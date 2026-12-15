@@ -911,6 +911,39 @@ pub(crate) fn references(object: &impl Interface) -> u32 {
     }
 }
 
+/// Releases allocator leases and held shadow references on finished small and
+/// copy lists outside the list mutexes so idle allocators and windows can be
+/// reclaimed promptly.
+fn sweep_finished_lists(finished: u64) {
+    let mut dropped_leases = Vec::new();
+    let mut dropped_shadows = Vec::new();
+    for pool_lock in [&SMALL_LISTS, &SMALL_COMPUTE_LISTS] {
+        if let Ok(mut pool) = pool_lock.try_lock() {
+            for (n, lease, _, held) in pool.iter_mut() {
+                if *n <= finished {
+                    if let Some(l) = lease.take() {
+                        dropped_leases.push(l);
+                    }
+                    if !held.is_empty() {
+                        dropped_shadows.append(held);
+                    }
+                }
+            }
+        }
+    }
+    if let Ok(mut pool) = COPY_LISTS.try_lock() {
+        for (n, lease, _) in pool.iter_mut() {
+            if *n <= finished
+                && let Some(l) = lease.take()
+            {
+                dropped_leases.push(l);
+            }
+        }
+    }
+    drop(dropped_shadows);
+    drop(dropped_leases);
+}
+
 /// Once a second, before a submission starts: lets go of what nothing
 /// names any more (copies of windows of title memory).
 fn sweep() {
@@ -929,9 +962,11 @@ fn sweep() {
     }
     crate::pipeline::save_lists_soon();
     crate::drivercache::start();
+    let finished = finished();
+    sweep_finished_lists(finished);
+    crate::allocators::trim_idle();
     crate::shadow::let_go_idle();
     crate::heaps::trim_idle_card_spare();
-    let finished = finished();
     crate::shadow::trim_uploads(finished, now);
     crate::heapfeed::trim_uploads(finished, now);
 }
@@ -8375,13 +8410,20 @@ impl Host {
         let kind = crate::queues::allocator_kind(compute);
         let is_compute = kind == crate::allocators::COMPUTE;
         let finished = FINISHED.load(Ordering::Acquire);
-        let (leases, kept) = {
+        let (leases, dropped_shadows, kept) = {
+            let mut dropped_shadows = Vec::new();
             let pool_lock = if is_compute { &SMALL_COMPUTE_LISTS } else { &SMALL_LISTS };
             let mut pool = pool_lock.lock().unwrap_or_else(|e| e.into_inner());
             let leases = completed_leases(pool.iter_mut().map(|(n, lease, ..)| (*n, lease)), finished);
+            for (_, _, _, held) in pool.iter_mut().filter(|(n, ..)| *n <= finished) {
+                if !held.is_empty() {
+                    dropped_shadows.append(held);
+                }
+            }
             let kept = pool.iter().position(|(n, ..)| *n <= finished).map(|i| pool.swap_remove(i));
-            (leases, kept)
+            (leases, dropped_shadows, kept)
         };
+        drop(dropped_shadows);
         drop(leases);
         let list = match kept {
             Some((_, _, list, held)) => {
@@ -17312,6 +17354,52 @@ impl Host {
             }),
             Err(e) => {
                 tracing::warn!(error = %e, size, "host buffers: no unordered-access buffer");
+                None
+            }
+        }
+    }
+
+    /// A shared (host RAM, L0 write-back) unordered-access buffer used only when
+    /// local card memory is past its budget target (`crate::pieces` overflow).
+    #[track_caller]
+    pub(crate) fn shared_uav_buffer(&self, pool: Pool, size: u64) -> Option<ID3D12Resource> {
+        crate::made::at("shared card buffer", size);
+        let heap = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_CUSTOM,
+            CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+            MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+            ..Default::default()
+        };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: size.max(1),
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        let mut buffer: Option<ID3D12Resource> = None;
+        // SAFETY: plain creation of a custom L0 shared UAV buffer.
+        let made = unsafe {
+            self.device.CreateCommittedResource(
+                &heap,
+                D3D12_HEAP_FLAG_NONE,
+                &desc,
+                D3D12_RESOURCE_STATE_COMMON,
+                None,
+                &mut buffer,
+            )
+        };
+        match made {
+            Ok(()) => buffer.inspect(|b| {
+                crate::hostmem::committed(pool, &heap, b);
+                note_buffer("shared unordered access", b, size);
+            }),
+            Err(e) => {
+                tracing::warn!(error = %e, size, "host buffers: no shared unordered-access buffer");
                 None
             }
         }

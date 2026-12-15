@@ -47,6 +47,41 @@ const KINDS: [D3D12_COMMAND_LIST_TYPE; 3] = [
     D3D12_COMMAND_LIST_TYPE_COMPUTE,
 ];
 
+/// Max idle reset allocators retained per kind on Wine/Proton.
+///
+/// On NVIDIA + vkd3d-proton, every simultaneously live VkCommandBuffer inside an
+/// allocator's VkCommandPool consumes ~100 KiB of driver-private pushbuffer VRAM
+/// uncounted by DXGI and retained permanently by the driver's high-water pool.
+/// Bounding the free pool prevents burst allocators (e.g. world-load spikes) from
+/// staying alive and later accumulating 20-40 VkCommandBuffers each.
+const DEFAULT_MAX_FREE_WINE: [usize; 3] = [32, 4, 4];
+const MIN_WARM_FREE: [usize; 3] = [8, 1, 1];
+const IDLE_TRIM_FRAMES: u64 = 120;
+
+fn resolve_max_free(kind: usize, asked: Option<usize>, on_wine: bool) -> usize {
+    match asked {
+        Some(0) => usize::MAX,
+        Some(n) => if kind == DIRECT { n } else { n.min(DEFAULT_MAX_FREE_WINE[kind]).max(1) },
+        None => {
+            if on_wine {
+                DEFAULT_MAX_FREE_WINE[kind]
+            } else {
+                usize::MAX
+            }
+        }
+    }
+}
+
+fn max_free_for(kind: usize) -> usize {
+    static OVERRIDE: OnceLock<Option<usize>> = OnceLock::new();
+    let asked = *OVERRIDE.get_or_init(|| {
+        std::env::var("LARP_MAX_FREE_ALLOCATORS")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+    });
+    resolve_max_free(kind, asked, crate::host::on_wine())
+}
+
 /// One allocator and what it is used for.
 struct Pooled {
     allocator: ID3D12CommandAllocator,
@@ -56,6 +91,11 @@ struct Pooled {
     recording: AtomicBool,
     /// Its resets since it was made ([`retire_after`]).
     resets: AtomicU32,
+    /// Highest number of command lists opened on this allocator between resets.
+    /// Approximates the VkCommandBuffer count retained in its VkCommandPool.
+    peak_opens: AtomicU32,
+    /// Last presented frame in which a list was opened on this allocator.
+    last_frame: AtomicU64,
     state: Mutex<State>,
 }
 
@@ -71,6 +111,8 @@ struct State {
     /// Leases out: lists recorded from it since its reset whose recording
     /// is not done with.
     leases: u32,
+    /// Lists opened on this allocator since its last reset.
+    opens: u32,
     /// In a thread's allocators for the frame ([`Taken`]): lists may still
     /// be opened on it.
     taken: bool,
@@ -81,6 +123,10 @@ struct State {
 impl Drop for Pooled {
     fn drop(&mut self) {
         COUNTS[ALIVE].fetch_sub(1, Relaxed);
+        let peak = u64::from(*self.peak_opens.get_mut());
+        if peak > 0 {
+            LIVE_CMDBUFS.fetch_sub(peak, Relaxed);
+        }
     }
 }
 
@@ -171,9 +217,10 @@ fn retires(pooled: &Pooled) -> bool {
     claim_retirement(&RETIRED_AT, crate::queue::presented())
 }
 
-/// Resets an allocator no lease and no thread holds and keeps it for reuse,
-/// or lets it go where it is due ([`retires`]).
-/// (Nothing else can reach it: no thread takes it, no list is on it.)
+/// Resets an allocator no lease and no thread holds and keeps it for reuse
+/// up to [`max_free_for`], or lets it go where due ([`retires`]), dropping
+/// excess burst allocators immediately so they cannot linger in `FREE` and
+/// inflate driver-private command pools.
 fn free(pooled: Arc<Pooled>) {
     if retires(&pooled) {
         // Every list recorded from it has landed (no lease is out), which is
@@ -182,14 +229,64 @@ fn free(pooled: Arc<Pooled>) {
         COUNTS[RETIRED].fetch_add(1, Relaxed);
         return;
     }
+    let kind = pooled.kind;
+    let cap = max_free_for(kind);
+    if FREE.lock().unwrap_or_else(|e| e.into_inner())[kind].len() >= cap {
+        DROPPED_EXCESS.fetch_add(1, Relaxed);
+        drop(pooled);
+        return;
+    }
+    lock(&pooled).opens = 0;
     // SAFETY: every list recorded from it since its reset gave its lease
     // back: none is recording, and none the card may still run.
     if let Err(e) = unsafe { pooled.allocator.Reset() } {
         crate::host::fail(format_args!("a command allocator did not reset ({e})"));
     }
     COUNTS[RESET].fetch_add(1, Relaxed);
-    let kind = pooled.kind;
-    FREE.lock().unwrap_or_else(|e| e.into_inner())[kind].push(pooled);
+    let mut free = FREE.lock().unwrap_or_else(|e| e.into_inner());
+    if free[kind].len() >= cap {
+        drop(free);
+        DROPPED_EXCESS.fetch_add(1, Relaxed);
+        drop(pooled);
+        return;
+    }
+    free[kind].push(pooled);
+}
+
+/// Releases reset allocators in `FREE` that have been unused for at least
+/// [`IDLE_TRIM_FRAMES`], while keeping [`MIN_WARM_FREE`] warm allocators per
+/// kind so steady-state frames do not allocate.
+pub(crate) fn trim_idle() {
+    trim_idle_at(crate::queue::presented());
+}
+
+fn trim_idle_at(now: u64) {
+    let mut retired = Vec::new();
+    {
+        let mut free = FREE.lock().unwrap_or_else(|e| e.into_inner());
+        for (kind, pool) in free.iter_mut().enumerate() {
+            let min_warm = MIN_WARM_FREE[kind];
+            if pool.len() <= min_warm {
+                continue;
+            }
+            let mut kept = Vec::with_capacity(pool.len());
+            let mut remaining = pool.len();
+            for item in pool.drain(..) {
+                let idle = now.saturating_sub(item.last_frame.load(Relaxed)) >= IDLE_TRIM_FRAMES;
+                if idle && remaining > min_warm {
+                    retired.push(item);
+                    remaining -= 1;
+                } else {
+                    kept.push(item);
+                }
+            }
+            *pool = kept;
+        }
+    }
+    if !retired.is_empty() {
+        IDLE_RELEASED.fetch_add(retired.len() as u64, Relaxed);
+        drop(retired);
+    }
 }
 
 /// A thread's allocators for the frame, by kind.
@@ -242,6 +339,318 @@ mod tests {
         assert!(allocators.is_empty());
         assert_eq!(allocators.as_ptr(), allocation);
         assert_eq!(allocators.capacity(), capacity);
+    }
+
+    #[test]
+    fn wine_free_allocator_cap_bounds_burst_pools_and_honors_override() {
+        assert_eq!(resolve_max_free(DIRECT, None, true), DEFAULT_MAX_FREE_WINE[DIRECT]);
+        assert_eq!(resolve_max_free(COPY, None, true), DEFAULT_MAX_FREE_WINE[COPY]);
+        assert_eq!(resolve_max_free(COMPUTE, None, true), DEFAULT_MAX_FREE_WINE[COMPUTE]);
+        assert_eq!(resolve_max_free(DIRECT, None, false), usize::MAX);
+        assert_eq!(resolve_max_free(DIRECT, Some(0), true), usize::MAX);
+        assert_eq!(resolve_max_free(DIRECT, Some(16), true), 16);
+        assert_eq!(resolve_max_free(COPY, Some(16), true), DEFAULT_MAX_FREE_WINE[COPY]);
+        assert_eq!(resolve_max_free(COPY, Some(2), true), 2);
+    }
+}
+
+#[cfg(test)]
+mod repro {
+    use super::*;
+    use std::time::Duration;
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_UNKNOWN;
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+    use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
+    use windows::core::Interface;
+
+    fn make_uav_buf(device: &ID3D12Device, size: u64) -> ID3D12Resource {
+        let mut res: Option<ID3D12Resource> = None;
+        unsafe {
+            device
+                .CreateCommittedResource(
+                    &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                    D3D12_HEAP_FLAG_NONE,
+                    &D3D12_RESOURCE_DESC {
+                        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                        Width: size,
+                        Height: 1,
+                        DepthOrArraySize: 1,
+                        MipLevels: 1,
+                        Format: DXGI_FORMAT_UNKNOWN,
+                        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                        Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                        ..Default::default()
+                    },
+                    D3D12_RESOURCE_STATE_COMMON,
+                    None,
+                    &mut res,
+                )
+                .unwrap();
+        }
+        res.unwrap()
+    }
+
+    fn make_compute_pso(device: &ID3D12Device) -> (ID3D12RootSignature, ID3D12PipelineState) {
+        use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
+        use windows::Win32::Graphics::Direct3D::ID3DBlob;
+        let hlsl = "RWByteAddressBuffer dst : register(u0); [numthreads(1,1,1)] void main(uint3 id : SV_DispatchThreadID) { dst.Store(0, id.x); }";
+        let mut code: Option<ID3DBlob> = None;
+        unsafe {
+            D3DCompile(
+                hlsl.as_ptr().cast(),
+                hlsl.len(),
+                windows::core::s!("cs"),
+                None,
+                None,
+                windows::core::s!("main"),
+                windows::core::s!("cs_5_1"),
+                0,
+                0,
+                &mut code,
+                None,
+            )
+            .unwrap();
+            let code = code.unwrap();
+            let param = D3D12_ROOT_PARAMETER {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_UAV,
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+                Anonymous: D3D12_ROOT_PARAMETER_0 {
+                    Descriptor: D3D12_ROOT_DESCRIPTOR { ShaderRegister: 0, RegisterSpace: 0 },
+                },
+            };
+            let rs_desc = D3D12_ROOT_SIGNATURE_DESC {
+                NumParameters: 1,
+                pParameters: &param,
+                ..Default::default()
+            };
+            let mut rs_blob: Option<ID3DBlob> = None;
+            D3D12SerializeRootSignature(&rs_desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut rs_blob, None).unwrap();
+            let rs_blob = rs_blob.unwrap();
+            let root: ID3D12RootSignature = device
+                .CreateRootSignature(
+                    0,
+                    std::slice::from_raw_parts(rs_blob.GetBufferPointer().cast::<u8>(), rs_blob.GetBufferSize()),
+                )
+                .unwrap();
+            let pso: ID3D12PipelineState = device
+                .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::ManuallyDrop::new(Some(root.clone())),
+                    CS: D3D12_SHADER_BYTECODE {
+                        pShaderBytecode: code.GetBufferPointer(),
+                        BytecodeLength: code.GetBufferSize(),
+                    },
+                    ..Default::default()
+                })
+                .unwrap();
+            (root, pso)
+        }
+    }
+
+    fn record_dispatch(list: &ID3D12GraphicsCommandList, root: &ID3D12RootSignature, pso: &ID3D12PipelineState, uav_va: u64) {
+        unsafe {
+            list.SetComputeRootSignature(root);
+            list.SetPipelineState(pso);
+            list.SetComputeRootUnorderedAccessView(0, uav_va);
+            for _ in 0..200 {
+                list.Dispatch(1, 1, 1);
+            }
+        }
+    }
+
+    fn emit_sample(phase: &str) {
+        std::thread::sleep(Duration::from_millis(120));
+        let f = crate::cardmem::fresh_figures().expect("fresh DXGI figures");
+        println!(
+            "REPRO_SAMPLE phase={phase} dxgi_used_mb={} dxgi_budget_mb={} system_budget_mb={} \
+             system_drop_mb={} driver_reserve_mb={} target_mb={} alive={} peak={} created={} \
+             cmdbufs={} cmdbufs_peak={} dropped_excess={} idle_released={}",
+            f.used >> 20,
+            f.budget >> 20,
+            f.system >> 20,
+            crate::cardmem::system_drop_bytes() >> 20,
+            crate::cardmem::driver_reserve_bytes() >> 20,
+            f.target() >> 20,
+            alive(),
+            peak(),
+            created_total(),
+            live_cmdbufs(),
+            peak_cmdbufs(),
+            dropped_excess(),
+            idle_released(),
+        );
+        std::thread::sleep(Duration::from_millis(320));
+    }
+
+    fn wait_queue(queue: &ID3D12CommandQueue, fence: &ID3D12Fence, event: windows::Win32::Foundation::HANDLE, val: &mut u64) {
+        *val += 1;
+        unsafe {
+            queue.Signal(fence, *val).unwrap();
+            if fence.GetCompletedValue() < *val {
+                fence.SetEventOnCompletion(*val, event).unwrap();
+                WaitForSingleObject(event, INFINITE);
+            }
+        }
+    }
+
+    fn flush_tls_taken(device: &ID3D12Device, list: &ID3D12GraphicsCommandList) {
+        // Opening one list after advancing `presented()` triggers `Taken::let_go()` on this thread.
+        let lease = open(DIRECT, list).unwrap();
+        unsafe { list.Close().unwrap() };
+        lease.closed();
+        drop(lease);
+        let _ = device;
+    }
+
+    /// Fast hardware GPU regression test for the NVIDIA + vkd3d-proton command
+    /// allocator pool VRAM gap blowup.
+    ///
+    /// Simulates:
+    /// 1. World-load concurrency burst (~180 simultaneous command lists)
+    /// 2. 10 rounds of steady heavy frames (20 sequential lists/allocator across 20 allocators)
+    ///    interleaved with lightweight 160-list streaming bursts that rotate LIFO `FREE`
+    /// 3. Idle trim + DXGI `system_drop_mb` / `target_mb` verification
+    ///
+    /// Run via `~/Games-trial-control/vodka-vram-repro` under `LARP_MAX_FREE_ALLOCATORS=0`
+    /// (historical unbounded pool) vs default bounded pool.
+    #[test]
+    #[ignore = "hardware GPU regression test invoked by vodka-vram-repro"]
+    fn command_pool_gap_repro() {
+        crate::cardmem::ask(Some(12288 << 20));
+        let host = crate::host::host().expect("D3D12 host");
+        let device = &host.device;
+        let queue: ID3D12CommandQueue = unsafe {
+            device
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                    Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    ..Default::default()
+                })
+                .unwrap()
+        };
+        let queue = &queue;
+        let fence: ID3D12Fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap() };
+        let event = unsafe { CreateEventW(None, false, false, None).unwrap() };
+        let mut fence_val = 0u64;
+
+        let uav_buf = make_uav_buf(device, 64 << 10);
+        let uav_va = unsafe { uav_buf.GetGPUVirtualAddress() };
+        let (root, pso) = make_compute_pso(device);
+        let flush_list = closed_list(DIRECT, device).unwrap();
+        let heavy_lists: Vec<ID3D12GraphicsCommandList> =
+            (0..20).map(|_| closed_list(DIRECT, device).unwrap()).collect();
+        let burst_lists: Vec<ID3D12GraphicsCommandList> =
+            (0..160).map(|_| closed_list(DIRECT, device).unwrap()).collect();
+
+        emit_sample("init");
+
+        // Phase 1: World-load burst (180 simultaneous open command lists -> 180 allocators).
+        crate::queue::advance_presented_for_test(1);
+        {
+            let mut leases = Vec::with_capacity(180);
+            let mut exec: Vec<Option<ID3D12CommandList>> = Vec::with_capacity(180);
+            for list in heavy_lists.iter().chain(burst_lists.iter()) {
+                let lease = open(DIRECT, list).unwrap();
+                record_dispatch(list, &root, &pso, uav_va);
+                leases.push(lease);
+            }
+            for (list, lease) in heavy_lists.iter().chain(burst_lists.iter()).zip(leases.iter()) {
+                unsafe { list.Close().unwrap() };
+                lease.closed();
+                exec.push(Some(list.cast().unwrap()));
+            }
+            unsafe { queue.ExecuteCommandLists(&exec) };
+            wait_queue(queue, &fence, event, &mut fence_val);
+            crate::queue::advance_presented_for_test(1);
+            drop(leases);
+            flush_tls_taken(device, &flush_list);
+        }
+        emit_sample("after_burst");
+
+        // Phase 2: 10 gameplay rounds. Each round records 20 heavy allocators (20 sequential
+        // Compute Dispatch lists each, synchronized with a Barrier so all 20 run concurrently)
+        // followed by a 160-list lightweight streaming burst. Under an unbounded LIFO FREE
+        // pool, the lightweight burst buries the warm heavy allocators so the next round pops
+        // 20 fresh allocators and inflates them too, pumping all 180 allocators to 20
+        // VkCommandBuffers each (~3,600 total = +360 MiB uncounted NVIDIA VRAM).
+        // Under the bounded pool, excess burst allocators drop immediately.
+        let rounds = std::env::var("REPRO_ROUNDS")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(10);
+        for r in 1..=rounds {
+            crate::queue::advance_presented_for_test(1);
+            let mut heavy_leases = Vec::with_capacity(20 * 20);
+            let mut burst_leases = Vec::with_capacity(160);
+            let mut exec: Vec<Option<ID3D12CommandList>> = Vec::with_capacity(20 * 20 + 160);
+
+            let barrier = std::sync::Barrier::new(20);
+            let heavy_res: Vec<Vec<(Lease, ID3D12GraphicsCommandList)>> = std::thread::scope(|s| {
+                let mut handles = Vec::with_capacity(20);
+                for _ in 0..20 {
+                    let root_ref = &root;
+                    let pso_ref = &pso;
+                    let barrier_ref = &barrier;
+                    handles.push(s.spawn(move || {
+                        let mut tl_items = Vec::with_capacity(20);
+                        for _ in 0..20 {
+                            let list = closed_list(DIRECT, device).unwrap();
+                            let lease = open(DIRECT, &list).unwrap();
+                            record_dispatch(&list, root_ref, pso_ref, uav_va);
+                            unsafe { list.Close().unwrap() };
+                            lease.closed();
+                            tl_items.push((lease, list));
+                        }
+                        // Hold all 20 worker threads' allocators concurrently before any thread
+                        // exits and returns its allocator to FREE.
+                        barrier_ref.wait();
+                        tl_items
+                    }));
+                }
+                handles.into_iter().map(|h| h.join().unwrap()).collect()
+            });
+            let mut heavy_list_guards = Vec::with_capacity(20 * 20);
+            for v in heavy_res {
+                for (lease, list) in v {
+                    exec.push(Some(list.cast().unwrap()));
+                    heavy_leases.push(lease);
+                    heavy_list_guards.push(list);
+                }
+            }
+
+            // Concurrently, a varying lightweight streaming burst opens 1 list per allocator
+            // (matching varying world-cell streaming concurrency across gameplay frames).
+            let burst_n = 160 - 20 * ((r - 1) % 8);
+            for list in &burst_lists[..burst_n] {
+                let lease = open(DIRECT, list).unwrap();
+                record_dispatch(list, &root, &pso, uav_va);
+                burst_leases.push(lease);
+            }
+            for (list, lease) in burst_lists[..burst_n].iter().zip(burst_leases.iter()) {
+                unsafe { list.Close().unwrap() };
+                lease.closed();
+                exec.push(Some(list.cast().unwrap()));
+            }
+            unsafe { queue.ExecuteCommandLists(&exec) };
+            wait_queue(queue, &fence, event, &mut fence_val);
+
+            // Advance frame and release heavy allocators FIRST, then burst allocators
+            // (matching render-frame completion followed by async streaming burst completion).
+            crate::queue::advance_presented_for_test(1);
+            drop(heavy_leases);
+            drop(heavy_list_guards);
+            drop(burst_leases);
+            flush_tls_taken(device, &flush_list);
+
+            if r == 3 || r == 6 || r == rounds {
+                emit_sample(&format!("round_{r}"));
+            }
+        }
+
+        // Phase 3: Advance 150 frames and trim idle allocators.
+        crate::queue::advance_presented_for_test(150);
+        trim_idle();
+        emit_sample("idle");
+        unsafe { device.GetDeviceRemovedReason().unwrap() };
     }
 }
 
@@ -317,9 +726,19 @@ fn claim(pooled: &Pooled, frame: u64) -> bool {
     }
     let mut state = lock(pooled);
     state.leases += 1;
+    state.opens += 1;
+    let opens = state.opens;
     if state.frame != frame {
         state.frame = frame;
         COUNTS[USED].fetch_add(1, Relaxed);
+    }
+    pooled.last_frame.store(frame, Relaxed);
+    let prev_peak = pooled.peak_opens.load(Relaxed);
+    if opens > prev_peak {
+        pooled.peak_opens.store(opens, Relaxed);
+        let delta = u64::from(opens - prev_peak);
+        let live = LIVE_CMDBUFS.fetch_add(delta, Relaxed) + delta;
+        PEAK_CMDBUFS.fetch_max(live, Relaxed);
     }
     true
 }
@@ -337,12 +756,16 @@ fn take(kind: usize, taken: bool) -> windows::core::Result<Arc<Pooled>> {
             crate::made::at(if kind == COPY { "copy command allocator" } else { "command allocator" }, 0);
             // SAFETY: plain object creation.
             let allocator: ID3D12CommandAllocator = unsafe { host.device.CreateCommandAllocator(KINDS[kind]) }?;
-            COUNTS[ALIVE].fetch_add(1, Relaxed);
+            let alive = COUNTS[ALIVE].fetch_add(1, Relaxed) + 1;
+            PEAK_ALIVE.fetch_max(alive, Relaxed);
+            CREATED_TOTAL.fetch_add(1, Relaxed);
             Arc::new(Pooled {
                 allocator,
                 kind,
                 recording: AtomicBool::new(false),
                 resets: AtomicU32::new(0),
+                peak_opens: AtomicU32::new(0),
+                last_frame: AtomicU64::new(crate::queue::presented()),
                 state: Mutex::default(),
             })
         }
@@ -387,6 +810,40 @@ const RETIRED: usize = 5;
 /// ([`skipped`]); allocators alive; and, since the start, allocators
 /// released for their age ([`retires`]).
 static COUNTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+static PEAK_ALIVE: AtomicU64 = AtomicU64::new(0);
+static CREATED_TOTAL: AtomicU64 = AtomicU64::new(0);
+static LIVE_CMDBUFS: AtomicU64 = AtomicU64::new(0);
+static PEAK_CMDBUFS: AtomicU64 = AtomicU64::new(0);
+static DROPPED_EXCESS: AtomicU64 = AtomicU64::new(0);
+static IDLE_RELEASED: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn alive() -> u64 {
+    COUNTS[ALIVE].load(Relaxed)
+}
+
+pub(crate) fn peak() -> u64 {
+    PEAK_ALIVE.load(Relaxed)
+}
+
+pub(crate) fn created_total() -> u64 {
+    CREATED_TOTAL.load(Relaxed)
+}
+
+pub(crate) fn live_cmdbufs() -> u64 {
+    LIVE_CMDBUFS.load(Relaxed)
+}
+
+pub(crate) fn peak_cmdbufs() -> u64 {
+    PEAK_CMDBUFS.load(Relaxed)
+}
+
+pub(crate) fn dropped_excess() -> u64 {
+    DROPPED_EXCESS.load(Relaxed)
+}
+
+pub(crate) fn idle_released() -> u64 {
+    IDLE_RELEASED.load(Relaxed)
+}
 
 /// A submission did not send a host list: it was given back with nothing
 /// recorded since (a title list submitted again with no reset).

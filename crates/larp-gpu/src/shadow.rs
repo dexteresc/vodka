@@ -2047,17 +2047,28 @@ pub(crate) fn window_use() -> [u64; 7] {
 ///
 /// The next read of that memory makes a new copy and copies the window
 /// again. Called before a submission starts, by the thread that submits.
+fn pressure_idle_ms(ram_idle_ms: u64, card: Option<crate::cardmem::Figures>) -> u64 {
+    match card {
+        Some(f) if f.over_budget() => ram_idle_ms.min(1_000),
+        Some(f) if f.budget != 0 && f.used > f.target() => ram_idle_ms.min(2_000),
+        _ => ram_idle_ms,
+    }
+}
+
 pub(crate) fn let_go_idle() {
     const IDLE_FRAMES: u64 = 4;
+    let card = crate::cardmem::figures();
     let_go_idle_with(
         &LOOSE,
         &CARDED,
         crate::host::sample_shadow_ram,
         |s, idle_ms| {
+            let idle_ms = pressure_idle_ms(idle_ms, card);
             // A window of memory the GPU owns holds its bytes alone: kept.
             !s.owned && crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, IDLE_FRAMES)
         },
         |s, idle_ms| {
+            let idle_ms = pressure_idle_ms(idle_ms, card);
             !s.owned
                 && crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, IDLE_FRAMES)
                 && crate::host::references(&s.buffer) == 1
