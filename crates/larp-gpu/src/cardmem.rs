@@ -120,28 +120,29 @@ pub(crate) struct Figures {
 
 impl Figures {
     /// What the layer aims to stay under: the budget less a thirty-second
-    /// of it, at least [`MARGIN_LEAST`].
+    /// of it, at least [`MARGIN_LEAST`], widened on Wine/NVIDIA by any
+    /// driver-private VRAM reserve (`DRIVER_RESERVE`).
     /// (LarpCity PR #5691.)
     pub(crate) fn target(&self) -> u64 {
-        self.budget.saturating_sub((self.budget / 32).max(MARGIN_LEAST))
+        target_with_reserve(self.budget, DRIVER_RESERVE.load(Relaxed))
+    }
+
+    /// Effective budget ceiling accounting for uncounted Wine/NVIDIA driver
+    /// VRAM (command pool pushbuffers, BVH scratch, Streamline internal heaps).
+    pub(crate) fn effective_budget(&self) -> u64 {
+        effective_budget_with_reserve(self.budget, DRIVER_RESERVE.load(Relaxed))
     }
 
     /// Respect a lower launch budget. A zero DXGI budget gives no usable limit.
     pub(crate) fn over_budget(&self) -> bool {
-        self.budget != 0 && self.used > self.budget
+        self.budget != 0 && self.used > self.effective_budget()
     }
 
     /// Adapted from Testgithub-cpu's VODKA #1377. Keep the nearest band
     /// whole within the margin. Past the budget, allow both near-band
     /// drops as in VGLALALA's vodka-rdna 9cd83d07, even without refusals.
     fn pressure_floor(&self) -> u32 {
-        if self.over_budget() {
-            MOST_PRESSURE
-        } else if self.budget != 0 && self.used > self.target() {
-            CARD_OVER_MOST
-        } else {
-            0
-        }
+        pressure_floor_with_reserve(self.budget, self.used, DRIVER_RESERVE.load(Relaxed))
     }
 
     /// The free space the streamed textures' heaps are held at while the
@@ -151,6 +152,73 @@ impl Figures {
     pub(crate) fn reserve(&self) -> u64 {
         (self.budget / 16).clamp(RESERVE_LEAST, RESERVE_MOST)
     }
+}
+
+/// Minimum target margin on Wine/NVIDIA cards with >= 8 GiB budget so
+/// driver-private VRAM uncounted by DXGI stays under `budget`.
+const WINE_NVIDIA_MIN_RESERVE: u64 = 768 << 20;
+const WINE_NVIDIA_DROP_CUSHION: u64 = 384 << 20;
+const MAX_SYSTEM_DROP: u64 = 2048 << 20;
+
+static SYSTEM_PEAK: AtomicU64 = AtomicU64::new(0);
+static LAST_SYSTEM_DROP: AtomicU64 = AtomicU64::new(0);
+static DRIVER_RESERVE: AtomicU64 = AtomicU64::new(0);
+
+fn compute_driver_reserve(budget: u64, system_drop: u64, wine_nvidia: bool) -> u64 {
+    if !wine_nvidia || budget == 0 {
+        return 0;
+    }
+    let min_reserve = if budget >= (8 << 30) {
+        WINE_NVIDIA_MIN_RESERVE
+    } else {
+        (budget / 16).max(MARGIN_LEAST)
+    };
+    let cushion = if budget >= (8 << 30) {
+        WINE_NVIDIA_DROP_CUSHION
+    } else {
+        (budget / 32).max(MARGIN_LEAST)
+    };
+    let drop_reserve = system_drop.min(MAX_SYSTEM_DROP).saturating_add(cushion);
+    min_reserve.max(drop_reserve).min(budget / 4)
+}
+
+fn target_with_reserve(budget: u64, reserve: u64) -> u64 {
+    budget.saturating_sub((budget / 32).max(MARGIN_LEAST).max(reserve))
+}
+
+fn effective_budget_with_reserve(budget: u64, reserve: u64) -> u64 {
+    budget.saturating_sub(reserve / 2)
+}
+
+fn pressure_floor_with_reserve(budget: u64, used: u64, reserve: u64) -> u32 {
+    if budget == 0 {
+        return 0;
+    }
+    if used > effective_budget_with_reserve(budget, reserve) {
+        MOST_PRESSURE
+    } else if used > target_with_reserve(budget, reserve) {
+        CARD_OVER_MOST
+    } else {
+        0
+    }
+}
+
+fn observe_system_budget(system: u64) -> u64 {
+    if system == 0 {
+        return 0;
+    }
+    let peak = SYSTEM_PEAK.fetch_max(system, Relaxed).max(system);
+    let drop = peak.saturating_sub(system).min(MAX_SYSTEM_DROP);
+    LAST_SYSTEM_DROP.store(drop, Relaxed);
+    drop
+}
+
+pub(crate) fn system_drop_bytes() -> u64 {
+    LAST_SYSTEM_DROP.load(Relaxed)
+}
+
+pub(crate) fn driver_reserve_bytes() -> u64 {
+    DRIVER_RESERVE.load(Relaxed)
 }
 
 /// The least margin between the budget and the target. (A sixteenth of the
@@ -205,10 +273,12 @@ fn refresh_look(l: &mut Look) {
 /// Sample after a large allocation without resetting this frame's placement accounting.
 pub(crate) fn fresh_figures() -> Option<Figures> {
     let asked = ASKED.load(Relaxed);
-    crate::host::host().and_then(|h| h.video_memory()).map(|[system, used, ..]| Figures {
-        budget: if asked == 0 { system } else { system.min(asked) },
-        system,
-        used,
+    crate::host::host().and_then(|h| h.video_memory()).map(|[system, used, ..]| {
+        let budget = if asked == 0 { system } else { system.min(asked) };
+        let drop = observe_system_budget(system);
+        let wine_nvidia = crate::host::on_wine() && larp_shader::emit::host_nvidia();
+        DRIVER_RESERVE.store(compute_driver_reserve(budget, drop, wine_nvidia), Relaxed);
+        Figures { budget, system, used }
     })
 }
 
@@ -472,6 +542,7 @@ pub(crate) fn pressure_tick(frame: u64) {
     let shortage = shortage(refused, delta.space, budget, next_budget);
     if let Some(level) = p.step(Sample { refused: shortage, pool_milli, card_floor }) {
         PRESSURE_LEVEL.store(u64::from(level), Relaxed);
+        crate::pager::set_pressure_scale(level);
         tracing::info!(
             level,
             pool_mb = used >> 20,
@@ -523,11 +594,27 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64, f: Figures, in
         .collect::<Vec<_>>()
         .join(", ");
     let free = mb(a.free[crate::hostmem::Place::Card as usize]);
+    let (slab_live, slab_kept) = crate::ownedslab::stats();
+    let (geo_local, geo_shared) = crate::pieces::geometry_stats();
     tracing::info!(
         pools = %pools,
         free_in_layer_heaps_mb = free,
+        local_geometry_mb = mb(geo_local),
+        shared_geometry_mb = mb(geo_shared),
+        ownedslab_live_mb = mb(slab_live),
+        ownedslab_kept_mb = mb(slab_kept),
+        allocator_alive = crate::allocators::alive(),
+        allocator_peak = crate::allocators::peak(),
+        allocator_created = crate::allocators::created_total(),
+        allocator_cmdbufs = crate::allocators::live_cmdbufs(),
+        allocator_cmdbufs_peak = crate::allocators::peak_cmdbufs(),
+        excess_allocators_dropped = crate::allocators::dropped_excess(),
+        idle_allocators_released = crate::allocators::idle_released(),
         card_mb = mb(f.used),
         budget_mb = mb(f.budget),
+        system_budget_mb = mb(f.system),
+        system_drop_mb = mb(system_drop_bytes()),
+        driver_reserve_mb = mb(driver_reserve_bytes()),
         target_mb = mb(f.target()),
         budget_samples = interval.samples,
         over_target_samples = interval.over_target,
@@ -1047,5 +1134,34 @@ mod tests {
             run(&mut p, CALM, LOWER_FRAMES << MOST_BOUNCES);
         }
         assert!(p.bounces <= MOST_BOUNCES);
+    }
+
+    #[test]
+    fn wine_nvidia_driver_reserve_tightens_target_and_tracks_system_budget_drop() {
+        let budget = 12 * GIB;
+        // Native Windows leaves reserve at zero and target at 1/32.
+        assert_eq!(compute_driver_reserve(budget, 600 << 20, false), 0);
+        assert_eq!(target_with_reserve(budget, 0), budget - (384 << 20));
+        // Wine/NVIDIA reserves at least 768 MiB on >= 8 GiB cards.
+        let base_reserve = compute_driver_reserve(budget, 0, true);
+        assert_eq!(base_reserve, 768 << 20);
+        assert_eq!(target_with_reserve(budget, base_reserve), budget - (768 << 20));
+        assert_eq!(effective_budget_with_reserve(budget, base_reserve), budget - (384 << 20));
+        // Growing system budget drop widens the reserve 1-for-1 above 384 MiB.
+        let widened = compute_driver_reserve(budget, 600 << 20, true);
+        assert_eq!(widened, 984 << 20);
+        assert_eq!(target_with_reserve(budget, widened), budget - (984 << 20));
+        // Escalates to MOST_PRESSURE before DXGI usage + uncounted driver memory exceeds budget.
+        assert_eq!(pressure_floor_with_reserve(budget, target_with_reserve(budget, widened), widened), 0);
+        assert_eq!(
+            pressure_floor_with_reserve(budget, target_with_reserve(budget, widened) + 1, widened),
+            CARD_OVER_MOST
+        );
+        assert_eq!(
+            pressure_floor_with_reserve(budget, effective_budget_with_reserve(budget, widened) + 1, widened),
+            MOST_PRESSURE
+        );
+        // Capped at budget / 4 so external desktop apps cannot starve the title.
+        assert_eq!(compute_driver_reserve(budget, 10 * GIB, true), (2048 + 384) << 20);
     }
 }

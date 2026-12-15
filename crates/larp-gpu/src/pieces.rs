@@ -248,11 +248,31 @@ struct Buffer {
     resource: ID3D12Resource,
     /// The slots it takes.
     slots: u32,
+    /// Bytes of this backing buffer, for local/shared telemetry.
+    bytes: u64,
+    /// Placed in shared host memory (L0) because local VRAM was past target.
+    shared: bool,
     /// A large buffer's free units: first unit → units, apart.
     free: Option<BTreeMap<u32, u32>>,
     /// A large buffer that is a reserved one: its memory follows its
     /// pieces' spans.
     sparse: Option<Arc<crate::sparse::Sparse>>,
+}
+
+static GEOMETRY_LOCAL_BYTES: AtomicU64 = AtomicU64::new(0);
+static GEOMETRY_SHARED_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// Local VRAM and shared host-RAM geometry buffer bytes, for `cardmem` telemetry.
+pub(crate) fn geometry_stats() -> (u64, u64) {
+    (GEOMETRY_LOCAL_BYTES.load(Relaxed), GEOMETRY_SHARED_BYTES.load(Relaxed))
+}
+
+fn should_spill_geometry_to_shared(size: u64, figures: Option<crate::cardmem::Figures>) -> bool {
+    figures.is_some_and(|f| f.budget != 0 && f.used.saturating_add(size) > f.target())
+}
+
+fn is_empty_large(free: &BTreeMap<u32, u32>) -> bool {
+    free.len() == 1 && free.get(&0) == Some(&UNITS)
 }
 
 /// What waits for the submissions started at a release to finish.
@@ -334,36 +354,75 @@ impl State {
         found
     }
 
+    /// Removes buffer `slot` once every piece and submission referencing it has finished.
+    fn release_buffer(&mut self, slot: u32) {
+        if let Some(b) = self.buffers.remove(&slot) {
+            if b.shared {
+                GEOMETRY_SHARED_BYTES.fetch_sub(b.bytes, Relaxed);
+            } else {
+                GEOMETRY_LOCAL_BYTES.fetch_sub(b.bytes, Relaxed);
+            }
+            let mut shadows = SHADOWS.write().unwrap_or_else(|e| e.into_inner());
+            for s in slot..slot + b.slots {
+                self.taken[s as usize] = false;
+                if let Some(e) = shadows.get_mut(s as usize) {
+                    *e = None;
+                }
+            }
+            // Views staged there answer no more.
+            let start = slot_address(slot);
+            crate::descriptor::stage::changed(start, start + u64::from(b.slots) * LARGE);
+            // Lists not yet run that still hold the host copy keep the buffer.
+            drop(b);
+        }
+    }
+
     /// What waited for submissions that have now finished is free again.
     fn settle(&mut self) {
         let finished = crate::host::submissions().1;
+        let mut maybe_empty = Vec::new();
         while self.resting.front().is_some_and(|r| r.0 <= finished) {
             let Some((_, rest)) = self.resting.pop_front() else { break };
             add(SETTLED, 1);
             match rest {
                 Rest::Units(slot, first, n, span) => {
-                    if let Some(free) = self.buffers.get_mut(&slot).and_then(|b| b.free.as_mut()) {
+                    if let Some(b) = self.buffers.get_mut(&slot)
+                        && let Some(free) = b.free.as_mut()
+                    {
                         give(free, first, n);
+                        if b.sparse.is_none() && is_empty_large(free) {
+                            maybe_empty.push(slot);
+                        }
                     }
                     drop(span);
                 }
                 Rest::Own(slot) => {
-                    if let Some(b) = self.buffers.remove(&slot) {
-                        let mut shadows = SHADOWS.write().unwrap_or_else(|e| e.into_inner());
-                        for s in slot..slot + b.slots {
-                            self.taken[s as usize] = false;
-                            if let Some(e) = shadows.get_mut(s as usize) {
-                                *e = None;
-                            }
-                        }
-                        // Views staged there answer no more.
-                        let start = slot_address(slot);
-                        crate::descriptor::stage::changed(start, start + u64::from(b.slots) * LARGE);
-                        // Lists not yet run that still hold the host copy
-                        // keep the buffer.
-                        drop(b);
+                    self.release_buffer(slot);
+                }
+            }
+        }
+        // Reclaim empty non-sparse large buffers (always reclaim empty shared overflow
+        // buffers, and reclaim excess empty local buffers while keeping at least 2 warm).
+        maybe_empty.sort_unstable();
+        maybe_empty.dedup();
+        for slot in maybe_empty {
+            let should_reclaim = match self.buffers.get(&slot) {
+                Some(b) if b.sparse.is_none() && b.free.as_ref().is_some_and(is_empty_large) => {
+                    if b.shared {
+                        true
+                    } else {
+                        let local_large = self
+                            .buffers
+                            .values()
+                            .filter(|other| other.free.is_some() && !other.shared)
+                            .count();
+                        local_large > 2
                     }
                 }
+                _ => false,
+            };
+            if should_reclaim {
+                self.release_buffer(slot);
             }
         }
     }
@@ -408,12 +467,28 @@ impl State {
         } else {
             None
         };
+        let mut shared = false;
         let resource = match &sparse {
             Some(s) => {
                 crate::host::note_buffer("streamed geometry's pieces, reserved", s.resource(), size);
                 Some(s.resource().clone())
             }
-            None => host.uav_buffer(crate::hostmem::Pool::Geometry, size),
+            None => {
+                if should_spill_geometry_to_shared(size, crate::cardmem::fresh_figures()) {
+                    shared = true;
+                    tracing::info!(
+                        size_mb = size >> 20,
+                        "pieces: card memory near target; placing overflow geometry buffer in shared host memory"
+                    );
+                    host.shared_uav_buffer(crate::hostmem::Pool::Geometry, size)
+                        .or_else(|| {
+                            shared = false;
+                            host.uav_buffer(crate::hostmem::Pool::Geometry, size)
+                        })
+                } else {
+                    host.uav_buffer(crate::hostmem::Pool::Geometry, size)
+                }
+            }
         };
         let Some(resource) = resource else {
             add(NO_BUFFER, 1);
@@ -436,7 +511,12 @@ impl State {
             crate::descriptor::stage::changed(start, start + u64::from(slots) * LARGE);
         }
         let free = large.then(|| BTreeMap::from([(0, UNITS)]));
-        self.buffers.insert(slot, Buffer { resource, slots, free, sparse });
+        if shared {
+            GEOMETRY_SHARED_BYTES.fetch_add(size, Relaxed);
+        } else {
+            GEOMETRY_LOCAL_BYTES.fetch_add(size, Relaxed);
+        }
+        self.buffers.insert(slot, Buffer { resource, slots, bytes: size, shared, free, sparse });
         if large {
             self.large_made += 1;
             add(LARGE_MADE, 1);
@@ -458,10 +538,20 @@ impl State {
         }
         let n = (len / UNIT) as u32;
         let mut found = None;
-        for (&slot, b) in &mut self.buffers {
-            let Some(free) = b.free.as_mut() else { continue };
-            if let Some(first) = take_units(free, n) {
-                found = Some((slot, first));
+        // Prefer local VRAM geometry buffers first so hot geometry stays fast;
+        // only fall back to shared overflow buffers when local buffers are full.
+        for want_shared in [false, true] {
+            for (&slot, b) in &mut self.buffers {
+                if b.shared != want_shared {
+                    continue;
+                }
+                let Some(free) = b.free.as_mut() else { continue };
+                if let Some(first) = take_units(free, n) {
+                    found = Some((slot, first));
+                    break;
+                }
+            }
+            if found.is_some() {
                 break;
             }
         }
@@ -1513,5 +1603,34 @@ pub(crate) fn report(frames: f64) {
         for line in std::mem::take(&mut *OVER_NAMED.lock().unwrap_or_else(|e| e.into_inner())).iter() {
             tracing::debug!("  pieces, a buffer object made over bytes of a live piece: {line}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn overflow_geometry_spills_to_shared_only_past_card_target() {
+        let f = crate::cardmem::Figures {
+            budget: 12 << 30,
+            system: 15 << 30,
+            used: (11 << 30),
+        };
+        assert!(!should_spill_geometry_to_shared(LARGE, None));
+        assert!(!should_spill_geometry_to_shared(LARGE, Some(crate::cardmem::Figures { budget: 0, ..f })));
+        assert!(!should_spill_geometry_to_shared(LARGE, Some(f)));
+        let tight = crate::cardmem::Figures { used: f.target() - (128 << 20), ..f };
+        assert!(should_spill_geometry_to_shared(LARGE, Some(tight)));
+    }
+
+    #[test]
+    fn empty_large_buffer_detection_requires_all_units_coalesced() {
+        let mut free = BTreeMap::from([(0, UNITS)]);
+        assert!(is_empty_large(&free));
+        assert_eq!(take_units(&mut free, 1), Some(0));
+        assert!(!is_empty_large(&free));
+        give(&mut free, 0, 1);
+        assert!(is_empty_large(&free));
     }
 }

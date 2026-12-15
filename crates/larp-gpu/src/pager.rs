@@ -126,6 +126,12 @@ pub struct Title {
 /// The title's streaming categories, each with a budget of its own.
 const CATEGORIES: usize = 10;
 
+/// Startup category budgets captured after [`lower_categories`], used as the
+/// 100% baseline for dynamic pressure scaling ([`set_pressure_scale`]).
+static BASE_CATEGORIES: [AtomicU64; CATEGORIES] = [const { AtomicU64::new(0) }; CATEGORIES];
+static BASE_CATEGORIES_READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static LAST_PRESSURE_LEVEL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
 /// Where the title keeps the allocator's lock and counters ([`install`]).
 static TITLE: OnceLock<Title> = OnceLock::new();
 /// The category-scaling target in bytes. Zero uses the automatic target.
@@ -281,6 +287,83 @@ unsafe fn scale_categories(t: &Title, asked: u64) -> Option<[[u64; 2]; CATEGORIE
     Some(categories)
 }
 
+fn pressure_category_percent(level: u32) -> u64 {
+    match level {
+        0 => 100,
+        1 => 90,
+        2 => 75,
+        3 => 60,
+        _ => 45,
+    }
+}
+
+/// Captures the post-init category budgets so [`set_pressure_scale`] can scale
+/// them dynamically under VRAM pressure and restore them exactly at level 0.
+fn record_base_categories() {
+    let t = title();
+    if t.categories == 0 {
+        return;
+    }
+    for (i, slot) in BASE_CATEGORIES.iter().enumerate() {
+        let at = (t.categories + i * 8) as *const u64;
+        // SAFETY: init is paused in `open` before any streaming worker runs.
+        let v = unsafe { at.read_volatile() };
+        slot.store(v, Relaxed);
+    }
+    LAST_PRESSURE_LEVEL.store(0, Relaxed);
+    BASE_CATEGORIES_READY.store(true, Ordering::Release);
+}
+
+/// Scales the title's streaming category budgets from `base` according to
+/// streaming pressure `level`, keeping `g_mem_stream_pool_budget` untouched.
+///
+/// # Safety
+/// `t.categories` must point to [`CATEGORIES`] live 8-byte category budgets and
+/// the caller must hold the title's pager lock (or be single-threaded in tests).
+unsafe fn apply_pressure_categories(t: &Title, base: &[u64; CATEGORIES], level: u32) -> u64 {
+    let pct = pressure_category_percent(level);
+    let mut sum = 0u64;
+    for (i, &orig) in base.iter().enumerate() {
+        let scaled = if orig == 0 {
+            0
+        } else if pct >= 100 {
+            orig
+        } else {
+            (((u128::from(orig) * u128::from(pct)) / 100) as u64 & !0xFFFF).max(PAGE as u64)
+        };
+        let at = (t.categories + i * 8) as *mut u64;
+        // SAFETY: caller holds the pager lock and `t.categories` is live.
+        unsafe { at.write_volatile(scaled) };
+        sum = sum.saturating_add(scaled);
+    }
+    sum
+}
+
+/// Adjusts the title's per-category streaming budgets when `cardmem`'s
+/// streaming pressure level changes, without lowering `g_mem_stream_pool_budget`
+/// so required loads (map, phone, HUD) remain admitted.
+pub(crate) fn set_pressure_scale(level: u32) {
+    if !BASE_CATEGORIES_READY.load(Ordering::Acquire) || ARENA[1].load(Relaxed) == 0 {
+        return;
+    }
+    if LAST_PRESSURE_LEVEL.swap(level, Relaxed) == level {
+        return;
+    }
+    let base: [u64; CATEGORIES] = std::array::from_fn(|i| BASE_CATEGORIES[i].load(Relaxed));
+    let l = Locked::take();
+    // SAFETY: `l` holds the title's pager lock and `BASE_CATEGORIES_READY` is set.
+    let total = unsafe { apply_pressure_categories(l.0, &base, level) };
+    drop(l);
+    tracing::info!(
+        level,
+        percent = pressure_category_percent(level),
+        categories_mb = total >> 20,
+        "streamed memory: pressure level {level} scaled category budgets to {}% ({} MB total)",
+        pressure_category_percent(level),
+        total >> 20,
+    );
+}
+
 /// The arena `[base, base + len)` was reserved (in place of
 /// `xmem_pager_init`): hand-outs come from it from now on.
 pub fn open(base: usize, len: usize) {
@@ -290,6 +373,7 @@ pub fn open(base: usize, len: usize) {
     ARENA[1].store(pages as usize * PAGE, Relaxed);
     *state() = Some(State::new(base, pages));
     lower_categories();
+    record_base_categories();
     elastic_arm(pages as u64 * PAGE as u64);
     tracing::debug!(
         base = format_args!("{base:#x}"),
@@ -1841,6 +1925,29 @@ mod tests {
                 assert_eq!(t.budget(), native);
             });
         }
+    }
+
+    #[test]
+    fn pressure_category_scaling_scales_and_restores_without_touching_total_pool() {
+        const MIB: u64 = 1 << 20;
+        with_map_pool(6236 * MIB, 2, |t, _| {
+            let base = [1029, 96, 100, 80, 100, 16, 8, 16, 1, 0].map(|mb| mb * MIB);
+            let mut categories = base;
+            let title = Title { categories: (&raw mut categories) as usize, ..*t.0 };
+            // SAFETY: isolated live category array in unit test.
+            let sum_l2 = unsafe { apply_pressure_categories(&title, &base, 2) };
+            assert_eq!(categories[0], ((1029 * MIB * 75) / 100) & !0xFFFF);
+            assert_eq!(categories[9], 0);
+            assert!(sum_l2 < base.iter().sum::<u64>());
+            assert_eq!(t.budget(), 6236 * MIB);
+            // Level 4 drops further, still keeping non-zero categories >= 64 KiB.
+            let sum_l4 = unsafe { apply_pressure_categories(&title, &base, 4) };
+            assert!(sum_l4 < sum_l2);
+            assert!(categories[8] >= PAGE as u64);
+            // Level 0 restores bit-for-bit.
+            unsafe { apply_pressure_categories(&title, &base, 0) };
+            assert_eq!(categories, base);
+        });
     }
 
     #[test]

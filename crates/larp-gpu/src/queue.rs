@@ -1096,6 +1096,11 @@ pub(crate) fn presented() -> u64 {
     FRAMES.load(Ordering::Relaxed)
 }
 
+#[cfg(test)]
+pub(crate) fn advance_presented_for_test(delta: u64) -> u64 {
+    FRAMES.fetch_add(delta, Ordering::Relaxed) + delta
+}
+
 /// Shows the planes' first resources in our window, the later planes laid
 /// over the first (`crate::planes`).
 ///

@@ -35,13 +35,18 @@ use windows::Win32::Graphics::Direct3D12::{
 };
 
 /// The bytes of a heap.
-const HEAP: u64 = 16 << 20;
-/// The largest copy placed: one heap holds 16 of them at least.
+const HEAP: u64 = 8 << 20;
+/// The largest copy placed: one heap holds 8 of them at least.
 const LARGEST: u64 = 1 << 20;
 /// A buffer's placement alignment.
 const ALIGN: u64 = 1 << 16;
-/// What the heaps kept may hold past twice the copies alive.
-const SLACK: u64 = 64 << 20;
+/// What the heaps kept may hold past 1.25x the copies alive.
+const SLACK: u64 = 24 << 20;
+
+/// Live copy bytes and backing heap bytes for telemetry.
+pub(crate) fn stats() -> (u64, u64) {
+    (COUNTS.live.load(Relaxed), COUNTS.kept.load(Relaxed))
+}
 
 /// The bytes of copies placed and alive, and of the heaps that hold them
 /// (with the one placed in now).
@@ -93,10 +98,10 @@ fn fit(next: u64, size: u64) -> Option<(u64, u64)> {
 /// Whether one more heap may be made for a copy of `size` bytes, with
 /// `live` bytes of copies alive and `kept` bytes of heaps kept.
 fn may_grow(live: u64, kept: u64, size: u64) -> bool {
+    let total = live.saturating_add(size);
     kept.saturating_add(HEAP)
-        <= live
-            .saturating_add(size)
-            .saturating_mul(2)
+        <= total
+            .saturating_add(total / 4)
             .saturating_add(SLACK)
 }
 
@@ -372,7 +377,7 @@ mod tests {
 
     #[test]
     fn the_largest_copy_fits_a_fresh_heap_many_times() {
-        const { assert!(LARGEST <= HEAP / 16) };
+        const { assert!(LARGEST <= HEAP / 8) };
         assert_eq!(fit(0, LARGEST), Some((0, LARGEST)));
     }
 
@@ -428,7 +433,7 @@ mod tests {
             let (live, kept) = (c.live.load(Relaxed), c.kept.load(Relaxed));
             most = most.max(live);
             assert!(
-                kept <= 2 * most + SLACK + HEAP,
+                kept <= most + most / 4 + SLACK + HEAP,
                 "kept {kept} most alive {most} at {n}"
             );
         }
@@ -446,8 +451,8 @@ mod tests {
     fn short_lived_copies_are_all_placed() {
         let (placed, committed, _, kept) = churn(|n| Some(200 + n % 300));
         assert_eq!((placed, committed), (200_000, 0));
-        // The copies of about two heaps alive at the end.
-        assert!(kept <= 3 * HEAP, "kept {kept}");
+        // The copies of about four to five 8 MiB heaps alive at the end.
+        assert!(kept <= 48 << 20, "kept {kept}");
     }
 
     /// Lifetimes from one copy to about 100,000, spread: the heaps kept stay
