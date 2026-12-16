@@ -1449,6 +1449,17 @@ fn copy_scope(
     })
 }
 
+pub(crate) fn wait_copy_source(list: &HostList, src: &ID3D12Resource) {
+    let barrier = Buffer {
+        sync: [SYNC_ALL, SYNC_COPY],
+        access: [ACCESS_COMMON, ACCESS_COPY_SOURCE],
+        resource: src.as_raw(),
+        offset: 0,
+        size: u64::MAX,
+    };
+    record_buffers(list, &[barrier]);
+}
+
 pub(crate) fn wait_for_copy(list: &HostList, phase: Wait, src: &ID3D12Resource, dst: Option<&ID3D12Resource>) {
     if scoped_barriers()
         && let Some((barriers, count)) = copy_scope(phase, src.as_raw(), dst.map(Interface::as_raw))

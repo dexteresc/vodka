@@ -3636,18 +3636,20 @@ impl CardConstants {
 
 /// Order every shadow read, including fed and uploaded shadows. Only an
 /// all-zero fill has no source that could have been written by the GPU.
-fn order_card_copy<B>(
+/// A legacy UAV barrier only orders UAV->UAV; the source copy must use an
+/// enhanced `SYNC_ALL/ACCESS_COMMON -> SYNC_COPY/ACCESS_COPY_SOURCE` barrier
+/// so prior shader UAV writes are visible to `CopyBufferRegion` on Vulkan/vkd3d.
+fn order_card_copy(
     was_readable: bool,
     copy_len: u64,
-    transition_dest: impl FnOnce() -> B,
-    order_source: impl FnOnce() -> B,
-    emit: impl FnOnce(&[B]),
+    transition_dest: impl FnOnce(),
+    order_source: impl FnOnce(),
 ) {
-    match (was_readable, copy_len != 0) {
-        (true, true) => emit(&[transition_dest(), order_source()]),
-        (true, false) => emit(&[transition_dest()]),
-        (false, true) => emit(&[order_source()]),
-        (false, false) => {}
+    if was_readable {
+        transition_dest();
+    }
+    if copy_len != 0 {
+        order_source();
     }
 }
 
@@ -13512,9 +13514,8 @@ impl HostList {
             order_card_copy(
                 was_readable,
                 len,
-                || transition(&buffer, constants, D3D12_RESOURCE_STATE_COPY_DEST),
-                || uav_barrier_for(&shadow.buffer),
-                |barriers| self.list.ResourceBarrier(barriers),
+                || self.list.ResourceBarrier(&[transition(&buffer, constants, D3D12_RESOURCE_STATE_COPY_DEST)]),
+                || crate::barriers::wait_copy_source(self, &shadow.buffer),
             );
             self.list.CopyBufferRegion(&buffer, at, &shadow.buffer, offset, len);
             self.list.ResourceBarrier(&[transition(&buffer, D3D12_RESOURCE_STATE_COPY_DEST, constants)]);
@@ -13579,9 +13580,8 @@ impl HostList {
             order_card_copy(
                 was_readable,
                 copy_len,
-                || transition(&buffer, constants, D3D12_RESOURCE_STATE_COPY_DEST),
-                || uav_barrier_for(&shadow.buffer),
-                |barriers| self.list.ResourceBarrier(barriers),
+                || self.list.ResourceBarrier(&[transition(&buffer, constants, D3D12_RESOURCE_STATE_COPY_DEST)]),
+                || crate::barriers::wait_copy_source(self, &shadow.buffer),
             );
             if copy_len > 0 {
                 self.list.CopyBufferRegion(&buffer, at, &shadow.buffer, offset, copy_len);
@@ -19376,21 +19376,24 @@ mod removal_report_tests {
     #[test]
     fn padded_reread_orders_an_intervening_gpu_write_even_on_the_same_slab() {
         #[derive(Clone, Copy, PartialEq, Debug)]
-        enum Barrier { Dest, Uav }
+        enum Barrier { Dest, CopySource }
         let mut visible = 0;
         let mut read = |readable, written, len| {
-            let mut barriers = Vec::new();
-            order_card_copy(readable, len, || Barrier::Dest, || Barrier::Uav, |batch| {
-                barriers.extend_from_slice(batch);
-                if batch.contains(&Barrier::Uav) {
+            let barriers = std::cell::RefCell::new(Vec::new());
+            order_card_copy(
+                readable,
+                len,
+                || barriers.borrow_mut().push(Barrier::Dest),
+                || {
+                    barriers.borrow_mut().push(Barrier::CopySource);
                     visible = written;
-                }
-            });
-            (visible, barriers)
+                },
+            );
+            (visible, barriers.into_inner())
         };
-        assert_eq!(read(false, 1, 4), (1, vec![Barrier::Uav]));
+        assert_eq!(read(false, 1, 4), (1, vec![Barrier::CopySource]));
         // A GPU store changes the same four bytes before the next padded read.
-        assert_eq!(read(true, 2, 4), (2, vec![Barrier::Dest, Barrier::Uav]));
+        assert_eq!(read(true, 2, 4), (2, vec![Barrier::Dest, Barrier::CopySource]));
         assert_eq!(read(true, 3, 0), (2, vec![Barrier::Dest]));
     }
 
