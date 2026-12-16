@@ -272,6 +272,25 @@ pub(crate) fn has_setup_sync(this: This) -> bool {
     !this.is_null() && locked_recording(this).syncs != 0
 }
 
+/// Returns the current host-list ID for `this` after draining any deferred
+/// recording so `List`'s exclusive `Recording` cell is safe to inspect, or `0`
+/// if `this` is not one of our lists or has no host list yet.
+pub(crate) fn recording_id(this: This) -> u64 {
+    let this = if this.is_null() { this } else { thin::for_external(this) };
+    if this.is_null() {
+        return 0;
+    }
+    // SAFETY: `this` is either a title command list or one of ours; its first
+    // field is its COM vtable pointer.
+    let table = unsafe { this.cast::<*const ()>().read() };
+    if table != LIST_FUNCTIONS.0.as_ptr().cast() && table != NEWER_LIST_FUNCTIONS.0.as_ptr().cast() {
+        return 0;
+    }
+    // SAFETY: verified by vtable above; `thin::for_external` drained any worker.
+    let list = unsafe { recording(this) };
+    list.host.as_ref().map_or(0, |h| h.id())
+}
+
 /// Runs `f` on the host list and draw state of the title's list `this`, if it is one of
 /// ours (its function table is ours) and has a host list: for work of the layer's that a
 /// hooked call of the title records in the middle of the list (`crate::rt`).

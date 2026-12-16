@@ -771,6 +771,10 @@ pub(crate) struct State {
     /// (`promoted_srvs`, `promoted_table_srvs`, `promoted_bundle`, `promoted_cbvs`),
     /// invalidated in O(1) on any epoch, write, texture-readiness, heap, or reset change.
     promoted_stage_cache: PromotedStageCache,
+    /// Atomic per-table snapshot of promoted descriptor records taken under
+    /// `crate::list::table_reading(i)` before resolving a stage's promoted
+    /// bindings, preventing cross-frame tearing with concurrent table rewrites.
+    promoted_records: Vec<(u8, u32, [u64; 4])>,
 }
 
 /// Free-threaded D3D12 `IUnknown` hold buffered on `State` until list close/cut.
@@ -2142,6 +2146,7 @@ impl State {
         self.bundle_cache.clear();
         self.bundle_slots = SingleSlots::default();
         self.promoted_stage_cache.invalidate();
+        self.promoted_records.clear();
         self.last_list_view = (0, 0, 0);
         self.place_slab.clear();
         self.tables_gone = true;
@@ -3989,6 +3994,7 @@ impl Had {
 #[derive(Default)]
 struct Sent {
     had: [Vec<Had>; 2],
+    cbv_epoch: [u64; 2],
 }
 
 impl Sent {
@@ -3996,6 +4002,21 @@ impl Sent {
     /// known.
     fn begin(&mut self, compute: bool) {
         self.had[usize::from(compute)].iter_mut().for_each(|h| h.kind = 0);
+    }
+
+    /// Root CBVs are declared `DATA_STATIC_WHILE_SET_AT_EXECUTE`, so an
+    /// intervening GPU write/barrier (`indirect_epoch` advance) must re-emit
+    /// root CBV binds even when the GPU VA is unchanged.
+    fn sync_cbv_epoch(&mut self, compute: bool, epoch: u64) {
+        let side = usize::from(compute);
+        if self.cbv_epoch[side] != epoch {
+            self.cbv_epoch[side] = epoch;
+            for h in &mut self.had[side] {
+                if h.kind == Arg::Cbv as u8 {
+                    h.kind = 0;
+                }
+            }
+        }
     }
 
     fn forget(&mut self, compute: bool, param: u32) {
@@ -4330,6 +4351,7 @@ impl State {
             bundle_slots,
             bundle_scratch,
             promoted_stage_cache,
+            promoted_records,
         } = self;
         for &(heap, first, n) in dynamic.iter() {
             crate::descriptor::release_dynamic(heap, first, n);
@@ -4433,6 +4455,7 @@ impl State {
         *bundle_slots = SingleSlots::default();
         bundle_scratch.clear();
         promoted_stage_cache.invalidate();
+        promoted_records.clear();
     }
 
     /// Flushes buffered COM holds into `list`'s deferred holds under one lock
@@ -5609,6 +5632,7 @@ impl State {
         let promoted_cache_on = promoted_stage_cache_enabled();
         let pso_raw = p.pso.as_raw() as usize;
         let mut writes_buffers = false;
+        self.sent.sync_cbv_epoch(compute, list.indirect_epoch());
         for stage in &p.stages {
             let t = stage.translated();
             let plan = &stage.plan;
@@ -5735,6 +5759,7 @@ impl State {
                 }
             }
             if cached_promoted_slot.is_none() {
+                self.snapshot_promoted_tables(list_ctx.map(|(heap, ..)| heap), compute, stage);
                 if !stage.promoted_srvs.is_empty() {
                     for &(srv_idx, table_slot, entry, max_bytes, param) in &stage.promoted_srvs {
                         let mut steady = true;
@@ -7919,7 +7944,153 @@ impl State {
         if changed {
             self.table_srv_cache_key = key;
             self.table_srv_slot_cache.clear();
+            self.fed_table_srv_cache.clear();
         }
+    }
+
+    /// Snapshots every promoted descriptor entry used by `stage` one
+    /// persistent table at a time under `crate::list::table_reading(i)`,
+    /// matching `State::stand`'s lock discipline (never holding two table
+    /// locks at once, and never running staging/driver calls under the lock).
+    fn snapshot_promoted_tables(
+        &mut self,
+        heap: Option<&crate::descriptor::Heap>,
+        compute: bool,
+        stage: &crate::pipeline::host::Stage,
+    ) {
+        self.promoted_records.clear();
+        if stage.promoted_srvs.is_empty()
+            && stage.promoted_table_srvs.is_empty()
+            && stage.promoted_bundle.is_none()
+            && stage.promoted_table_uavs.is_empty()
+            && stage.promoted_uav_bundle.is_none()
+            && stage.promoted_cbvs.is_empty()
+        {
+            return;
+        }
+        let mut slot_mask = 0u64;
+        let mut mark = |ts: u8| {
+            if ts < 64 {
+                slot_mask |= 1u64 << ts;
+            }
+        };
+        for &(_, ts, ..) in &stage.promoted_srvs {
+            mark(ts);
+        }
+        for &(_, ts, ..) in &stage.promoted_table_srvs {
+            mark(ts);
+        }
+        if let Some(b) = &stage.promoted_bundle {
+            for &(_, _, ts, ..) in &b.entries {
+                mark(ts);
+            }
+        }
+        for &(_, ts, ..) in &stage.promoted_table_uavs {
+            mark(ts);
+        }
+        if let Some(b) = &stage.promoted_uav_bundle {
+            for &(_, _, ts, ..) in &b.entries {
+                mark(ts);
+            }
+        }
+        for &(ts, ..) in &stage.promoted_cbvs {
+            mark(ts);
+        }
+        while slot_mask != 0 {
+            let table_slot = slot_mask.trailing_zeros() as u8;
+            slot_mask &= slot_mask - 1;
+            self.snapshot_promoted_slot(heap, compute, table_slot, |capture| {
+                for &(_, ts, entry, ..) in &stage.promoted_srvs {
+                    if ts == table_slot {
+                        capture(entry);
+                    }
+                }
+                for &(_, ts, entry, ..) in &stage.promoted_table_srvs {
+                    if ts == table_slot {
+                        capture(entry);
+                    }
+                }
+                if let Some(b) = &stage.promoted_bundle {
+                    for &(_, _, ts, entry, _) in &b.entries {
+                        if ts == table_slot {
+                            capture(entry);
+                        }
+                    }
+                }
+                for &(_, ts, entry, ..) in &stage.promoted_table_uavs {
+                    if ts == table_slot {
+                        capture(entry);
+                    }
+                }
+                if let Some(b) = &stage.promoted_uav_bundle {
+                    for &(_, _, ts, entry, _) in &b.entries {
+                        if ts == table_slot {
+                            capture(entry);
+                        }
+                    }
+                }
+                for &(ts, entry, _) in &stage.promoted_cbvs {
+                    if ts == table_slot {
+                        capture(entry);
+                    }
+                }
+            });
+        }
+    }
+
+    /// Snapshots all requested entries of one `table_slot` under its
+    /// `crate::list::table_reading(i)` lock (if persistent), then drops the lock.
+    fn snapshot_promoted_slot(
+        &mut self,
+        heap: Option<&crate::descriptor::Heap>,
+        compute: bool,
+        table_slot: u8,
+        entries: impl FnOnce(&mut dyn FnMut(u32)),
+    ) {
+        let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(table_slot)) else {
+            return;
+        };
+        let described = self.table_slots[usize::from(compute)]
+            .get(usize::from(table_slot))
+            .filter(|s| s.table == table)
+            .map_or(Described::None, |s| s.described);
+        let in_heap = heap
+            .filter(|h| h.index(table).is_some())
+            .map(|h| entries_in(h, table));
+        let _guard = match described {
+            Described::Persistent(i) => crate::list::table_reading(i),
+            _ => None,
+        };
+        let records = &mut self.promoted_records;
+        let mut capture = |entry: u32| {
+            if in_heap.is_some_and(|n| entry >= n) {
+                return;
+            }
+            if records.iter().any(|&(s, e, _)| s == table_slot && e == entry) {
+                return;
+            }
+            let handle = table.wrapping_add(u64::from(entry) * 32);
+            records.push((table_slot, entry, crate::descriptor::record_words(handle)));
+        };
+        entries(&mut capture);
+    }
+
+    /// Reads the 4-qword descriptor record for `(table_slot, entry)`, preferring
+    /// the atomic per-table snapshot from [`Self::snapshot_promoted_tables`] and
+    /// falling back to a single-entry locked read for direct callers/tests.
+    fn promoted_record_words(&self, compute: bool, table_slot: u8, entry: u32, table: u64) -> [u64; 4] {
+        if let Some(&(_, _, words)) = self.promoted_records.iter().find(|&&(s, e, _)| s == table_slot && e == entry) {
+            return words;
+        }
+        let described = self.table_slots[usize::from(compute)]
+            .get(usize::from(table_slot))
+            .filter(|s| s.table == table)
+            .map_or(Described::None, |s| s.described);
+        let _guard = match described {
+            Described::Persistent(i) => crate::list::table_reading(i),
+            _ => None,
+        };
+        crate::descriptor::record_words(table.wrapping_add(u64::from(entry) * 32))
     }
 
     /// Both table CBVs and SRVs backed by constant records can reuse the
@@ -7978,8 +8149,8 @@ impl State {
         let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(table_slot)) else {
             return Ok(crate::shadow::zeros().unwrap_or(0));
         };
-        let handle = table.wrapping_add(u64::from(entry) * 32);
-        let (address, size) = match crate::descriptor::record_from_words(crate::descriptor::record_words(handle)) {
+        let words = self.promoted_record_words(compute, table_slot, entry, table);
+        let (address, size) = match crate::descriptor::record_from_words(words) {
             Some(crate::descriptor::DecodedRecord::Constant(address, size)) => (address, size),
             Some(crate::descriptor::DecodedRecord::Staged(r)) => match crate::descriptor::view_of_record(&r) {
                 Some(View::Constant(address, size)) => (address, size),
@@ -8134,8 +8305,8 @@ impl State {
         let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(table_slot)) else {
             return Ok(zeros(PromotedNull::Described));
         };
-        let handle = table.wrapping_add(u64::from(entry) * 32);
-        let Some(decoded) = crate::descriptor::record_from_words(crate::descriptor::record_words(handle)) else {
+        let words = self.promoted_record_words(compute, table_slot, entry, table);
+        let Some(decoded) = crate::descriptor::record_from_words(words) else {
             return Ok(zeros(PromotedNull::Described));
         };
         let r = match decoded {
@@ -8660,15 +8831,15 @@ impl State {
             inc_promoted_table_srv(7);
             return self.promoted_null(heap_key, host, encoded_shape, kind, PromotedNull::Described, steady_out);
         };
-        if !is_raw_srv && entry >= entries_in(heap, table) {
+        if entry >= entries_in(heap, table) {
             if uav {
                 inc_promoted_more(UAV_OUTSIDE_TABLE, 1);
             }
             inc_promoted_table_srv(7);
             return self.promoted_null(heap_key, host, encoded_shape, kind, PromotedNull::Described, steady_out);
         }
-        let handle = table.wrapping_add(u64::from(entry) * 32);
-        let Some(decoded) = crate::descriptor::record_from_words(crate::descriptor::record_words(handle)) else {
+        let words = self.promoted_record_words(compute, table_slot, entry, table);
+        let Some(decoded) = crate::descriptor::record_from_words(words) else {
             if uav {
                 inc_promoted_more(UAV_NO_RECORD, 1);
             }
@@ -12176,6 +12347,84 @@ mod tests {
         assert!(PromotedSource::Flight.shadow(missing).unwrap().is_none());
         assert!(PromotedSource::Flight.shadow::<u64>(|| Err(UploadUnavailable)).is_err());
         assert!(PromotedSource::Card.shadow(missing).is_err());
+    }
+
+    #[test]
+    fn prepare_table_srv_cache_clears_fed_table_srv_cache_on_refresh_change() {
+        let mut state = State::default();
+        state.prepare_table_srv_cache((1, 1), 0, 0);
+        state.fed_table_srv_cache.insert((7, 0x1000, 64), (11, 0));
+        state.table_srv_slot_cache.insert((7, 1, 1, 11), PromotedTableSlot::buffer(12, 0));
+        state.prepare_table_srv_cache((2, 1), 0, 0);
+        assert!(state.table_srv_slot_cache.is_empty());
+        assert!(state.fed_table_srv_cache.is_empty());
+    }
+
+    #[test]
+    fn sent_sync_cbv_epoch_forgets_only_cbvs_when_epoch_advances() {
+        let mut sent = Sent::default();
+        sent.at(true, 0).kind = Arg::Cbv as u8;
+        sent.at(true, 0).value = 0x1000;
+        sent.at(true, 1).kind = Arg::Table as u8;
+        sent.at(true, 1).value = 0x2000;
+        sent.sync_cbv_epoch(true, 0);
+        assert_eq!(sent.at(true, 0).kind, Arg::Cbv as u8);
+        assert_eq!(sent.at(true, 1).kind, Arg::Table as u8);
+        sent.sync_cbv_epoch(true, 1);
+        assert_eq!(sent.at(true, 0).kind, 0);
+        assert_eq!(sent.at(true, 1).kind, Arg::Table as u8);
+    }
+
+    #[test]
+    fn promoted_snapshot_blocks_on_concurrent_persistent_table_rewrite() {
+        const TABLE_IDX: u32 = 17;
+        let mut slots = [[0u64; 4]; 2];
+        let table = slots.as_mut_ptr() as u64;
+        let addr_for = move |epoch: u32| 0x4000_0000u64 + u64::from(epoch) * 256;
+        let write_epoch = move |epoch: u32, pause: bool| {
+            let addr = addr_for(epoch);
+            let desc = [addr as u32, (addr >> 32) as u32, 256, 0];
+            crate::descriptor::create_cbv(std::ptr::null_mut(), &desc, table);
+            if pause {
+                std::thread::yield_now();
+            }
+            crate::descriptor::create_cbv(std::ptr::null_mut(), &desc, table + 32);
+        };
+        write_epoch(1, false);
+
+        let mut state = State::default();
+        state.set_table_noted(true, 0, table, None);
+        state.table_slots[1][0].described = Described::Persistent(TABLE_IDX);
+
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let writer_done = std::sync::Arc::clone(&done);
+        let writer = std::thread::spawn(move || {
+            for epoch in 2u32..=400 {
+                let rewrite = crate::list::thin_drain();
+                assert!(rewrite.is_some(), "deferred table rewrite lock must be active");
+                crate::list::table_writing(TABLE_IDX);
+                write_epoch(epoch, true);
+                drop(rewrite);
+            }
+            writer_done.store(true, std::sync::atomic::Ordering::Release);
+        });
+
+        let mut checks = 0u32;
+        while !done.load(std::sync::atomic::Ordering::Acquire) || checks < 64 {
+            state.promoted_records.clear();
+            state.snapshot_promoted_slot(None, true, 0, |capture| {
+                capture(0);
+                capture(1);
+            });
+            let w0 = state.promoted_record_words(true, 0, 0, table);
+            let w1 = state.promoted_record_words(true, 0, 1, table);
+            assert_eq!(w0, w1, "promoted snapshot observed torn cross-frame persistent table entries");
+            checks += 1;
+            if checks > 50_000 {
+                break;
+            }
+        }
+        writer.join().unwrap();
     }
 
     #[test]

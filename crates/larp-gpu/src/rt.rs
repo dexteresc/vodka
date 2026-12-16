@@ -1207,7 +1207,7 @@ impl<T> Versions<T> {
 
     fn record_on(&mut self, data: T, replacement: bool, list: u64) -> Arc<Generation<T>> {
         let build = NEXT_BUILD.fetch_add(1, Ordering::Relaxed);
-        let allocation = self.latest().filter(|_| !replacement).map_or(build, |g| g.allocation);
+        let allocation = self.for_list(list).filter(|_| !replacement).map_or(build, |g| g.allocation);
         let g = Arc::new(Generation { allocation, build, list, data });
         self.pending.push(g.clone());
         g
@@ -1221,6 +1221,13 @@ impl<T> Versions<T> {
     /// A foreign recording can be cancelled even after we upload the table.
     fn for_list(&self, list: u64) -> Option<&Arc<Generation<T>>> {
         self.pending.iter().rev().find(|g| g.list == list).or(self.submitted.as_ref())
+    }
+
+    /// Whether another unsubmitted recording has a pending build on this address.
+    /// A second recording must never refit against or share mutable slab/range
+    /// memory with a foreign unsubmitted build that could be reordered or cancelled.
+    fn has_foreign_pending(&self, list: u64) -> bool {
+        self.pending.iter().any(|g| g.list != list)
     }
 
     fn readers(&self) -> impl Iterator<Item = &Arc<Generation<T>>> {
@@ -1410,6 +1417,57 @@ mod generation_tests {
         assert!(v.submit(&delayed, false).is_none());
         assert!(lease.upgrade().is_none());
         assert_eq!(v.data.0, 1024);
+    }
+
+    #[test]
+    fn foreign_pending_writer_blocks_refit_and_allocation_inheritance() {
+        let mut v = Versions::<u32>::new();
+        let standing = v.record_on(100, true, 1);
+        v.submit(&standing, false).unwrap();
+
+        // List 10 records a pending replacement build (not yet submitted).
+        let foreign = v.record_on(200, true, 10);
+        assert!(v.has_foreign_pending(20));
+        assert!(!v.has_foreign_pending(10));
+        // List 20 must see the submitted standing build, never list 10's unsubmitted build.
+        assert!(Arc::ptr_eq(v.for_list(20).unwrap(), &standing));
+        assert!(Arc::ptr_eq(v.for_list(10).unwrap(), &foreign));
+
+        // List 20 records a full build (`replacement = true`) with its own allocation,
+        // never inheriting list 10's pending allocation.
+        let own = v.record_on(300, true, 20);
+        assert_ne!(own.allocation, foreign.allocation);
+        assert_ne!(own.allocation, standing.allocation);
+
+        // Even if list 20 submits before list 10, it supersedes list 10 cleanly
+        // without ever having refitted against unbuilt memory.
+        let (_, displaced) = v.submit(&own, false).unwrap();
+        assert!(Arc::ptr_eq(&displaced.unwrap(), &standing));
+        assert!(v.submit(&foreign, false).is_none());
+        assert_eq!(v.submitted.as_ref().unwrap().data, 300);
+    }
+
+    #[test]
+    fn describe_zeroes_index_count_when_index_format_is_unknown() {
+        let mut raw = [0u8; 56];
+        // type = 0 (triangles), flags = 0, transform = 0
+        // index_format = 0 (UNKNOWN), vertex_format = 6 (R32G32B32_FLOAT)
+        raw[16..20].copy_from_slice(&0u32.to_le_bytes());
+        raw[20..24].copy_from_slice(&6u32.to_le_bytes());
+        // indices = 36 (stale count from title), vertices = 12
+        raw[24..28].copy_from_slice(&36u32.to_le_bytes());
+        raw[28..32].copy_from_slice(&12u32.to_le_bytes());
+        // ib = 0, vb = 0x1000, stride = 12
+        raw[40..48].copy_from_slice(&0x1000u64.to_le_bytes());
+        raw[48..56].copy_from_slice(&12u64.to_le_bytes());
+
+        let described = super::describe(raw.as_ptr() as u64, 0x2000).unwrap();
+        // SAFETY: Triangles geometry.
+        let tri = unsafe { described.desc.Anonymous.Triangles };
+        assert_eq!(tri.IndexFormat, windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_UNKNOWN);
+        assert_eq!(tri.IndexCount, 0);
+        assert_eq!(tri.IndexBuffer, 0);
+        assert_eq!(tri.VertexCount, 12);
     }
 
     #[test]
@@ -1684,8 +1742,14 @@ fn unshow(at: u64, shown: &mut Vec<Shown>) {
     }
 }
 
-fn current(at: u64) -> Option<Arc<Generation>> {
-    map_read().as_ref()?.get(&at)?.latest().cloned()
+/// Resolves the generation visible to `list` (`for_list(list)`) together with
+/// whether any foreign unsubmitted recording has a pending write on `at`.
+fn current_for_list(at: u64, list: u64) -> (Option<Arc<Generation>>, bool) {
+    let guard = map_read();
+    let Some(versions) = guard.as_ref().and_then(|m| m.get(&at)) else {
+        return (None, false);
+    };
+    (versions.for_list(list).cloned(), versions.has_foreign_pending(list))
 }
 
 /// A placement or copy can fail after consulting the title or driver.
@@ -1721,8 +1785,9 @@ struct Recordings {
 impl Recordings {
     fn put(&mut self, m: &mut Structures, at: u64, list: u64, data: Structure) {
         let old = m.get(&at);
-        let changed = old.and_then(|s| s.for_list(list)).and_then(|g| bottom(g)) != bottom(&data);
-        let replacement = old.is_some_and(|s| {
+        let base = old.and_then(|s| s.for_list(list));
+        let changed = base.and_then(|g| bottom(g)) != bottom(&data);
+        let replacement = base.is_none_or(|s| {
             s.top != data.top
                 || s.gpu != data.gpu
                 || s.resource != data.resource
@@ -3312,6 +3377,7 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
     // the call begins.
     let scratches: Vec<u64> = (0..count).map(|i| read::<u64>(descs as u64 + i * 80 + 0x28).unwrap_or(0)).collect();
     let ordered_scratches = ordered_scratch_addresses(&scratches);
+    let list_id = crate::list::recording_id(list as crate::object::This);
     let amd = larp_shader::emit::host_is_amd();
     let mut jobs = Vec::new();
     for i in 0..count {
@@ -3326,12 +3392,15 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
             // input"), not a full build's: the title updates a compacted structure in the range
             // it allocated at the compacted size. An update with no structure to update is made
             // a full build ([`record_jobs`]) and needs a full build's.
-            // In particular a Radeon compaction-flag mismatch promotes the
-            // refit to a full build. Place an oversized BLAS in a slab now,
-            // while it is safe to consult the title's allocation table.
+            // Only refit against a structure ordered before this recording (`for_list`) with
+            // no foreign unsubmitted writer that could execute out of order or be cancelled.
             let standing = if job.flags & PERFORM_UPDATE != 0 {
                 let m = map_read();
-                m.as_ref().and_then(|m| m.get(&dest)).and_then(|s| {
+                m.as_ref().and_then(|m| m.get(&dest)).and_then(|versions| {
+                    if versions.has_foreign_pending(list_id) {
+                        return None;
+                    }
+                    let s = versions.for_list(list_id)?;
                     let flags = resolved_build_flags(job.flags, Some(s.update_source()), job.top, job.geom_sig, amd);
                     (flags & PERFORM_UPDATE != 0).then_some(s.size)
                 })
@@ -3605,15 +3674,19 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
     if !disjoint_copy(from.gpu, from.size, gpu, size) {
         return;
     }
-    let previous = current(dest);
+    let list_id = crate::list::recording_id(list as crate::object::This);
+    let (previous, foreign_pending) = current_for_list(dest, list_id);
     // A copied TLAS and its later in-place builds must use the same pool
     // address, including when the first consumer was recorded before a refit.
+    // Never reuse a position range when another unsubmitted list is writing `dest`.
     let range = from.range.as_ref().and_then(|f| {
         if from.top {
             instance_array(dest, f.len)
         } else {
-            previous.as_ref().filter(|s| !s.top).and_then(|s| s.range.clone())
-                .filter(|r| r.len >= f.len).or_else(|| allocate(f.len, f.triangles, false))
+            (!foreign_pending)
+                .then(|| previous.as_ref().filter(|s| !s.top).and_then(|s| s.range.clone()).filter(|r| r.len >= f.len))
+                .flatten()
+                .or_else(|| allocate(f.len, f.triangles, false))
         }
     });
     if from.top && from.range.is_some() && range.is_none() {
@@ -3645,7 +3718,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             let Some(m) = guard.as_mut() else { return };
             // Same VA, flags and size are insufficient after free/reuse. Keep
             // the source generation used for sizing, including all BLAS holds.
-            if m.get(&dest).map(|s| s.build) != previous.as_ref().map(|s| s.build) {
+            if m.get(&dest).and_then(|s| s.for_list(l.id())).map(|g| g.build) != previous.as_ref().map(|s| s.build) {
                 return;
             }
             let Some(src) = m.get(&source).filter(|s| s.build == from.build) else {
@@ -3994,7 +4067,7 @@ fn describe(g: u64, stand_in: u64) -> Result<Described, Refusal> {
     let (vertex_host, stride_host) =
         if vertex_format == 16 { (DXGI_FORMAT_R32G32B32_FLOAT, 12) } else { (DXGI_FORMAT(vertex_format as i32), stride) };
     let (index_host, count_host) = match index_format {
-        0 => (DXGI_FORMAT_UNKNOWN, indices),
+        0 => (DXGI_FORMAT_UNKNOWN, 0),
         57 | 42 => (DXGI_FORMAT(index_format as i32), indices),
         53 => (DXGI_FORMAT_R16_UINT, indices / 3 * 3),
         _ => return Err(Refusal::IndexFormat),
@@ -4787,7 +4860,10 @@ fn publish_builds(accepted: &mut Vec<AcceptedBuild<'_>>, into: &mut PublishedInt
         let mut guard = map();
         let m = guard.get_or_insert_with(BTreeMap::new);
         for mut b in accepted.drain(..) {
-            if !still_previous(m, b.dest, b.previous) {
+            let visible = m.get(&b.dest).and_then(|s| s.for_list(into.list));
+            if visible.map(|g| g.build) != b.previous
+                || (b.updating && m.get(&b.dest).is_some_and(|s| s.has_foreign_pending(into.list)))
+            {
                 rejected.push(b);
                 continue;
             }
@@ -4821,11 +4897,11 @@ fn publish_builds(accepted: &mut Vec<AcceptedBuild<'_>>, into: &mut PublishedInt
             });
             // (an update keeps the full build's qword of the structure it updates, and its own
             // is its newest update's, [`Structure::compacted_size`])
-            if b.updating && m.get(&b.dest).is_some_and(|s| s.resized()) {
+            let prev = m.get(&b.dest).and_then(|s| s.for_list(into.list));
+            if b.updating && prev.is_some_and(|s| s.resized()) {
                 C[C_UPDATE_RESIZED].fetch_add(1, Ordering::Relaxed);
             }
             let (compacted, updated, prev_compactable) = if b.updating {
-                let prev = m.get(&b.dest);
                 (prev.and_then(|s| s.compacted.clone()), slot, prev.is_some_and(|s| s.compactable))
             } else {
                 (slot, None, false)
@@ -5002,10 +5078,16 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         // lock per batch ([`publish_builds`]), not one per job.
         let mut accepted: Vec<AcceptedBuild<'_>> = Vec::with_capacity(jobs.len());
         let mut dests = DestBatch::default();
-        // Every job's standing generation, under one MAP read lock.
-        let snapshot: Vec<Option<Arc<Generation>>> = {
+        // Every job's visible generation (`for_list`) and foreign-pending state, under one MAP read lock.
+        let snapshot: Vec<(Option<Arc<Generation>>, bool)> = {
             let guard = map_read();
-            jobs.iter().map(|j| guard.as_ref().and_then(|m| m.get(&j.dest)).and_then(|v| v.latest().cloned())).collect()
+            jobs.iter()
+                .map(|j| {
+                    guard.as_ref().and_then(|m| m.get(&j.dest)).map_or((None, false), |v| {
+                        (v.for_list(l.id()).cloned(), v.has_foreign_pending(l.id()))
+                    })
+                })
+                .collect()
         };
         let mut published_into = PublishedInto {
             list: l.id(),
@@ -5021,17 +5103,24 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         };
         let mut table_cursor = 0;
         for (k, job) in jobs.iter_mut().enumerate() {
-            // Re-resolve after placement. Do not hold the map across host calls.
+            // Re-resolve after placement. Only refit against or reuse mutable
+            // slab/range memory from generations ordered before this recording
+            // (`for_list`), never an unsubmitted foreign list's pending build.
             // A destination already in this batch is read again once the
             // builds before it are published.
-            let previous = if dests.repeat(job.dest) {
+            let (previous, foreign_pending) = if dests.repeat(job.dest) {
                 publish_builds(&mut accepted, &mut published_into, &mut access);
-                current(job.dest)
+                current_for_list(job.dest, l.id())
             } else {
                 snapshot[k].clone()
             };
-            let (source, was_compactable, old_lease) = previous.as_ref()
-                .map_or((None, false, None), |s| (Some(s.update_source()), s.compactable, s.lease.clone()));
+            let (source, was_compactable, old_lease) = if foreign_pending {
+                (None, false, None)
+            } else {
+                previous.as_ref().map_or((None, false, None), |s| {
+                    (Some(s.update_source()), s.compactable, s.lease.clone())
+                })
+            };
             let geom_sig = job.geom_sig;
             let flags = resolved_build_flags(job.flags, source, job.top, geom_sig, amd);
             let updating = flags & PERFORM_UPDATE != 0;
@@ -5123,10 +5212,14 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 job.array.clone()
             } else {
                 let (len, triangles) = copy_len(&job.geometries);
-                let own = previous.as_ref()
-                    .filter(|s| !s.top && s.gpu == gpu)
-                    .and_then(|s| s.range.clone())
-                    .filter(|r| r.len >= len);
+                let own = (!foreign_pending)
+                    .then(|| {
+                        previous.as_ref()
+                            .filter(|s| !s.top && s.gpu == gpu)
+                            .and_then(|s| s.range.clone())
+                            .filter(|r| r.len >= len)
+                    })
+                    .flatten();
                 if triangles == 0 {
                     None
                 } else if let Some(own) = own {
@@ -5682,15 +5775,10 @@ fn give_sizes(
             copied.push(&copy.buffer);
         }
     }
-    // Order the copies into title memory before later work on those
-    // buffers: one barrier per destination buffer, none without a copy. The
-    // builds before were ordered by record_jobs' own global barrier
-    // (larpcity/larp#6757).
-    let barriers = copied.barriers();
-    if !barriers.is_empty() {
-        // SAFETY: an open list; the buffers live while the list holds them
-        // (each copy is kept by its refresh) and `copied` holds a reference.
-        unsafe { l.list.ResourceBarrier(&barriers) };
+    // Order GPU post-build size copies (`COPY_DEST`) before any subsequent
+    // shader reads/writes in the same list.
+    if !copied.buffers.is_empty() {
+        crate::barriers::wait(l, crate::barriers::Wait::CopyAfter);
     }
 }
 
@@ -5709,6 +5797,7 @@ impl PostCopyBarriers {
     }
 
     /// A scoped UAV barrier per buffer copied into; none if none was.
+    #[allow(dead_code)]
     fn barriers(&self) -> Vec<D3D12_RESOURCE_BARRIER> {
         scoped_uav_barriers(self.buffers.iter())
     }

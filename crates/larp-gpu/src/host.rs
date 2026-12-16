@@ -19897,12 +19897,12 @@ mod removal_report_tests {
         assert!(!list.has_gpu_work());
         list.note_barriers(&[crate::barriers::FULL], &[]);
         assert_eq!(list.gpu_work.load(Ordering::Relaxed), GPU_BARRIERS);
-        assert!(list.fold_barriers(true, false).is_some());
+        assert!(list.fold_barriers(true, false, || true).is_some());
 
         list.note_rt_write();
         assert!(list.has_gpu_work());
         assert_eq!(list.gpu_work.load(Ordering::Relaxed), GPU_COMMANDS);
-        assert!(list.fold_barriers(true, false).is_none());
+        assert!(list.fold_barriers(true, false, || true).is_none());
         assert!(!list.has_pending_barriers.load(Ordering::Relaxed));
         list.close();
         list.release();
