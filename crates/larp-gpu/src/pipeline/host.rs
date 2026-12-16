@@ -918,6 +918,33 @@ fn sun_tile_lean_compute_guard(shaders: &[Arc<Shader>]) -> bool {
     matches!(shaders, [cs] if cs.stage == "compute" && SUN_TILE_HASHES.contains(&cs.hash.as_str()))
 }
 
+/// Skinning and RT-list compute shaders that hang on NVIDIA under vkd3d-proton
+/// with promoted bindings (6/6 identical device-loss submissions in the
+/// skinning + RT-build list). Route only these compute shaders through
+/// unpromoted bindings on NVIDIA; zero full shader rebuild and full
+/// promoted-binding FPS everywhere else.
+fn nvidia_rt_list_lean_compute_guard(shaders: &[Arc<Shader>], host_nvidia: bool) -> bool {
+    const NVIDIA_RT_LIST_HASHES: [&str; 15] = [
+        "3cf39f4495b908d0",
+        "4518151afe8c6c09",
+        "8f9eb68d0c6dd5cf",
+        "969c1cef8b783b39",
+        "e30970f1727063fd",
+        "dd24ff46af3ae6ee",
+        "82a2ad6d07417d36",
+        "e06a21f3cea46973",
+        "b5a672a450b321e2",
+        "72f552f4553fb5f9",
+        "48426bae580a080c",
+        "904e7a51e3fab26c",
+        "90a0692af4320129",
+        "f16876929fa64f9f",
+        "cb90a66c7fe122aa",
+    ];
+    host_nvidia
+        && matches!(shaders, [cs] if cs.stage == "compute" && NVIDIA_RT_LIST_HASHES.contains(&cs.hash.as_str()))
+}
+
 /// Retry only an invalid layout that still has promotions to remove.
 /// A lean build cannot take this path again.
 fn retry_lean(can_reduce: bool, error: &windows::core::Error) -> bool {
@@ -940,11 +967,18 @@ impl HostPipeline {
     /// state `g`, or for one compute shader. With `quad`, the quad mask
     /// variant of the graphics one (`super::quad_pipeline`).
     pub(crate) fn new(shaders: &[Arc<Shader>], g: Option<&GraphicsState>, quad: bool) -> Option<HostPipeline> {
-        let lean = sun_tile_lean_compute_guard(shaders);
-        if lean {
+        let sun_tile = sun_tile_lean_compute_guard(shaders);
+        let nvidia_rt_list = nvidia_rt_list_lean_compute_guard(shaders, larp_shader::emit::host_nvidia());
+        let lean = sun_tile || nvidia_rt_list;
+        if sun_tile {
             static LOGGED: std::sync::Once = std::sync::Once::new();
             LOGGED.call_once(|| {
                 tracing::info!(?shaders, "sun-tile guard active: using unpromoted bindings");
+            });
+        } else if nvidia_rt_list {
+            static LOGGED: std::sync::Once = std::sync::Once::new();
+            LOGGED.call_once(|| {
+                tracing::info!(?shaders, "NVIDIA RT-list compute guard active: using unpromoted bindings");
             });
         }
         Self::build(shaders, g, quad, false, lean)
@@ -2344,6 +2378,32 @@ mod tests {
             let shaders = [guard_shader("compute", hash)];
             assert!(sun_tile_lean_compute_guard(&shaders));
         }
+    }
+
+    #[test]
+    fn nvidia_rt_list_compute_guard_targets_only_rt_list_compute_on_nvidia() {
+        for hash in [
+            "3cf39f4495b908d0",
+            "4518151afe8c6c09",
+            "8f9eb68d0c6dd5cf",
+            "969c1cef8b783b39",
+            "e30970f1727063fd",
+            "dd24ff46af3ae6ee",
+            "82a2ad6d07417d36",
+            "e06a21f3cea46973",
+            "b5a672a450b321e2",
+            "72f552f4553fb5f9",
+            "48426bae580a080c",
+            "904e7a51e3fab26c",
+            "90a0692af4320129",
+            "f16876929fa64f9f",
+            "cb90a66c7fe122aa",
+        ] {
+            assert!(nvidia_rt_list_lean_compute_guard(&[guard_shader("compute", hash)], true));
+            assert!(!nvidia_rt_list_lean_compute_guard(&[guard_shader("compute", hash)], false));
+            assert!(!nvidia_rt_list_lean_compute_guard(&[guard_shader("pixel", hash)], true));
+        }
+        assert!(!nvidia_rt_list_lean_compute_guard(&[guard_shader("compute", "deadbeef00000000")], true));
     }
 
     #[test]
