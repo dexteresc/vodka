@@ -536,6 +536,12 @@ fn wide(s: &std::ffi::OsStr) -> Vec<u16> {
     s.encode_wide().chain(Some(0)).collect()
 }
 
+/// Streamline 2.14.16 calls `setDynamicMFGParams` (RTX 50 dynamic MFG) on every
+/// present even on Ada/Wine cards where it is unsupported, flooding logs at 60 Hz.
+fn is_dynamic_mfg_noise(text: &str) -> bool {
+    text.contains("setDynamicMFGParams") && text.contains("failed with status 1")
+}
+
 unsafe extern "C" fn log_message(kind: u32, message: *const c_char) {
     if message.is_null() {
         return;
@@ -543,6 +549,13 @@ unsafe extern "C" fn log_message(kind: u32, message: *const c_char) {
     // SAFETY: Streamline's terminated message, for the call.
     let text = unsafe { CStr::from_ptr(message) }.to_string_lossy();
     let text = text.trim_end();
+    if is_dynamic_mfg_noise(text) {
+        static SAID_DYNAMIC_MFG: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !SAID_DYNAMIC_MFG.swap(true, Relaxed) {
+            tracing::debug!("Streamline: {text} (harmless on non-MFG GPUs; further occurrences suppressed)");
+        }
+        return;
+    }
     match kind {
         2 => tracing::error!("Streamline: {text}"),
         1 => tracing::warn!("Streamline: {text}"),
@@ -1349,5 +1362,17 @@ mod tests {
     fn dlssg_rearm_fails_without_streamline() {
         assert!(super::api().is_none());
         assert_eq!(super::dlssg_rearm(2), None);
+    }
+
+    #[test]
+    fn dynamic_mfg_noise_filter_matches_only_harmless_status_1() {
+        use super::is_dynamic_mfg_noise;
+        assert!(is_dynamic_mfg_noise(
+            "[16-55-06][streamline][error][tid:544]rsync.cpp:660[setDynamicMFGParams] RSYNC: setDynamicMFGParams failed with status 1"
+        ));
+        assert!(!is_dynamic_mfg_noise(
+            "[16-55-06][streamline][warn][tid:544]d3d12.cpp:1427[waitCPUFence] Wait on gpu fence timed out after 500ms"
+        ));
+        assert!(!is_dynamic_mfg_noise("setDynamicMFGParams failed with status 2"));
     }
 }
