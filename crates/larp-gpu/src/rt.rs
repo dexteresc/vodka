@@ -1051,6 +1051,19 @@ impl RtHost {
         self.wine && self.nvidia && updatable
     }
 
+    /// On NVIDIA under Wine/Proton, updatable structures are never compacted
+    /// (`keep_whole`) and `resolved_build_flags` strips `ALLOW_COMPACTION` on
+    /// `PERFORM_UPDATE`. Strip `ALLOW_COMPACTION` consistently on prebuild,
+    /// initial build, and refit so `vkCmdBuildAccelerationStructuresKHR` never
+    /// violates VUID-vkCmdBuildAccelerationStructuresKHR-pInfos-03667.
+    fn gpu_build_flags(self, flags: u32) -> u32 {
+        if self.keep_whole(flags & ALLOW_UPDATE != 0) {
+            flags & !ALLOW_COMPACTION
+        } else {
+            flags
+        }
+    }
+
     fn order_position_copies(self, copied: bool) -> bool {
         self.wine && self.nvidia && copied
     }
@@ -3690,13 +3703,18 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         let pre_barriers = pre_targets.map(pool_uav_barrier);
         // SAFETY: an open list; both structures (and the process-lifetime positions pool)
         // live while the list holds them.
-        l.flush_pending_barriers();
         l.note_rt_write();
         unsafe {
             l4.ResourceBarrier(&pre_barriers[..pre_len]);
             l4.CopyRaytracingAccelerationStructure(gpu, from_gpu, how);
         }
         if let (Some(f), Some(r)) = (&from_range, &range) {
+            if ready.rt_host.order_position_copies(true) {
+                // Separate RTAS copy from the following positions-pool compute
+                // dispatch on NVIDIA/vkd3d-proton (#6204).
+                // SAFETY: an open list.
+                unsafe { l4.ResourceBarrier(&[uav_barrier()]) };
+            }
             let copies = &ready.copies;
             copies.copy.bind(l);
             let quads = (f.len / 16) as u32;
@@ -3856,7 +3874,8 @@ fn size_job(ready: &Ready, job: &mut Job) {
     // Recording fills in GPU addresses but preserves the presence of each
     // transform. Only presence, never the stand-in address, enters the hash.
     job.geom_sig = geom_signature(job.top, job.count, &geometries);
-    let inputs = host_inputs(job.top, job.flags & !PERFORM_UPDATE, job.count, &geometries, instances);
+    let gpu_flags = ready.rt_host.gpu_build_flags(job.flags & !PERFORM_UPDATE);
+    let inputs = host_inputs(job.top, gpu_flags, job.count, &geometries, instances);
     // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
     unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut job.info) };
 }
@@ -4125,6 +4144,31 @@ mod compaction_tests {
     }
 
     #[test]
+    fn nvidia_wine_updatable_gpu_build_flags_match_between_initial_build_and_refit() {
+        use super::{ALLOW_UPDATE, RtHost};
+        let requested = ALLOW_UPDATE | ALLOW_COMPACTION;
+        for (wine, nvidia) in [(true, true), (true, false), (false, true), (false, false)] {
+            let host = RtHost { wine, nvidia };
+            let init_gpu = host.gpu_build_flags(requested);
+            let amd = !nvidia;
+            let source = (false, true, init_gpu, 123);
+            let refit_resolved = resolved_build_flags(requested | PERFORM_UPDATE, Some(source), false, 123, amd);
+            let refit_gpu = host.gpu_build_flags(refit_resolved);
+            if wine && nvidia {
+                // VUID-vkCmdBuildAccelerationStructuresKHR-pInfos-03667:
+                // initial build and refit must match on ALLOW_COMPACTION.
+                assert_eq!(init_gpu & ALLOW_COMPACTION, 0);
+                assert_eq!(refit_gpu & ALLOW_COMPACTION, 0);
+                assert_eq!(init_gpu, refit_gpu & !PERFORM_UPDATE);
+                // Static (non-updatable) BLASes still allow compaction.
+                assert_eq!(host.gpu_build_flags(ALLOW_COMPACTION) & ALLOW_COMPACTION, ALLOW_COMPACTION);
+            } else {
+                assert_eq!(init_gpu, requested);
+            }
+        }
+    }
+
+    #[test]
     fn compaction_requires_the_current_query_even_when_an_older_size_fits() {
         let size = |refit, update: Option<u64>| {
             super::checked_compacted_size(1024, refit, Some(&256), update.as_ref(), |n| *n)
@@ -4321,7 +4365,8 @@ pub(crate) fn prebuild(inputs: u64, stream: u64) -> Option<[u64; 3]> {
             }
         }
         let instances = if h.top && h.count > 0 { stand_in } else { 0 };
-        let inputs = host_inputs(h.top, h.flags, h.count, &geometries, instances);
+        let gpu_flags = ready.rt_host.gpu_build_flags(h.flags);
+        let inputs = host_inputs(h.top, gpu_flags, h.count, &geometries, instances);
         let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
         // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
         unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info) };
@@ -4837,6 +4882,8 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         && let Some(out) = buffer(decoded, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing decoded inputs")
     {
         // The decoders can read title shader writes, just like the builds.
+        // Flush any coalesced title barriers and mark GPU work before dispatching.
+        l.note_gpu_work();
         // SAFETY: an open list and a live buffer.
         let base = unsafe {
             // Prior title writes to vertex and index inputs are unknown.
@@ -5019,15 +5066,16 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 (Some(t.live.holds.clone()), Some(t.live.ranges.clone()))
             });
             let instance_descs = instances.map_or(0, |t| t.gpu);
-            let inputs = host_inputs(job.top, flags, job.count, &job.geometries, instance_descs);
             let info = job.info;
             // Keep the driver allocation outside the structure map's write lock.
             let updatable = flags & ALLOW_UPDATE != 0;
             let keep_whole = ready.rt_host.keep_whole(updatable);
-            // A refit can lose ALLOW_COMPACTION in resolved_build_flags. If
-            // the title asks for its size, answer on the CPU without restoring
-            // the flag on the GPU or allocating a query for every refit.
-            let post_flags = if keep_whole && !job.posts.is_empty() { job.flags } else { flags };
+            let gpu_flags = ready.rt_host.gpu_build_flags(flags);
+            let inputs = host_inputs(job.top, gpu_flags, job.count, &job.geometries, instance_descs);
+            // A refit or NVIDIA/Wine keep_whole build can omit ALLOW_COMPACTION
+            // on the GPU. If the title asks for its size, answer on the CPU
+            // without restoring the flag on the GPU or allocating a query.
+            let post_flags = if keep_whole && !job.posts.is_empty() { job.flags } else { gpu_flags };
             let post_for_job = if updating && !was_compactable {
                 None
             } else {
@@ -5118,7 +5166,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                     span,
                     top: job.top,
                     updatable,
-                    build_flags: flags & !PERFORM_UPDATE,
+                    build_flags: gpu_flags & !PERFORM_UPDATE,
                     geom_sig,
                     holds,
                     range,
@@ -5284,10 +5332,11 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         passes = true;
     }
     l.flush_pending_barriers();
-    if ready.rt_host.order_position_copies(!writes.is_empty()) {
-        // NVIDIA/vkd3d-proton can hang if builds overlap position dispatches
-        // (#6204). This is separate from the inter-build scratch barriers.
-        // SAFETY: an open list, after the position copies and before any build.
+    if ready.rt_host.order_position_copies(passes) {
+        // NVIDIA/vkd3d-proton can hang if RTAS builds overlap preceding layer
+        // compute dispatches (DECODE, POSITIONS, INSTANCES, or position copies;
+        // #6204). This is separate from the inter-build scratch barriers.
+        // SAFETY: an open list, after any layer compute passes and before any build.
         unsafe { l4.ResourceBarrier(&[uav_barrier()]) };
     }
     crate::cardzones::own(l, "layer: ray-tracing structure builds");
@@ -5624,6 +5673,7 @@ fn give_sizes(
             };
             copy.refresh(l, dest, 8, Ask::sized(Who::RtRange, 8));
             copy.gpu_writes(l, dest, 8);
+            l.flush_pending_barriers();
             // SAFETY: an open list; both buffers live while the list holds them (the copy is
             // kept by its refresh).
             let offset = 8 * u64::from(slot.index);
@@ -7881,6 +7931,409 @@ mod triangles_shader_tests {
         let tlas_sig_11 = geom_signature(true, 11, &[]);
         assert!(update_compatible((true, true, 0x01, tlas_sig_10), true, 0x21, tlas_sig_10));
         assert!(!update_compatible((true, true, 0x01, tlas_sig_10), true, 0x21, tlas_sig_11));
+    }
+
+    #[test]
+    #[ignore = "hardware GPU crash reproducer for NVIDIA/vkd3d-proton RTAS + multi-queue hangs"]
+    fn rtas_and_queue_hang_repro() {
+        use std::time::Instant;
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_1;
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+        use windows::Win32::Graphics::Dxgi::*;
+        use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+
+        unsafe {
+            let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).expect("factory");
+            let mut chosen: Option<IDXGIAdapter1> = None;
+            let mut idx = 0u32;
+            while let Ok(adapter) = factory.EnumAdapters1(idx) {
+                idx += 1;
+                if let Ok(desc) = adapter.GetDesc1() {
+                    if desc.VendorId == 0x10DE {
+                        chosen = Some(adapter);
+                        break;
+                    }
+                }
+            }
+            let adapter = chosen.expect("NVIDIA adapter");
+            let mut device_opt: Option<ID3D12Device> = None;
+            D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_1, &mut device_opt).expect("D3D12CreateDevice");
+            let device = device_opt.expect("device");
+            let device5: ID3D12Device5 = device.cast().expect("ID3D12Device5");
+            let device3: ID3D12Device3 = device.cast().expect("ID3D12Device3");
+
+            let mk_queue = |ty| -> ID3D12CommandQueue {
+                device
+                    .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                        Type: ty,
+                        ..Default::default()
+                    })
+                    .expect("queue")
+            };
+            let gfx_q = mk_queue(D3D12_COMMAND_LIST_TYPE_DIRECT);
+            let cmp_q = mk_queue(D3D12_COMMAND_LIST_TYPE_COMPUTE);
+            let cpy_q = mk_queue(D3D12_COMMAND_LIST_TYPE_COPY);
+
+            let mk_buf = |heap_ty, size: u64, flags, state| -> ID3D12Resource {
+                let mut res: Option<ID3D12Resource> = None;
+                device
+                    .CreateCommittedResource(
+                        &D3D12_HEAP_PROPERTIES {
+                            Type: heap_ty,
+                            ..Default::default()
+                        },
+                        D3D12_HEAP_FLAG_NONE,
+                        &D3D12_RESOURCE_DESC {
+                            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                            Width: size.max(256),
+                            Height: 1,
+                            DepthOrArraySize: 1,
+                            MipLevels: 1,
+                            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                            Flags: flags,
+                            ..Default::default()
+                        },
+                        state,
+                        None,
+                        &mut res,
+                    )
+                    .expect("buffer");
+                res.unwrap()
+            };
+
+            // Upload 64 triangles (192 vertices)
+            let verts_bytes = (192 * 12) as u64;
+            let vb = mk_buf(
+                D3D12_HEAP_TYPE_UPLOAD,
+                verts_bytes,
+                D3D12_RESOURCE_FLAG_NONE,
+                D3D12_RESOURCE_STATE_GENERIC_READ,
+            );
+            let mut ptr = std::ptr::null_mut();
+            vb.Map(0, None, Some(&mut ptr)).expect("map vb");
+            let floats = std::slice::from_raw_parts_mut(ptr.cast::<f32>(), 192 * 3);
+            for t in 0..64usize {
+                let b = t * 9;
+                let x = (t % 8) as f32;
+                let y = (t / 8) as f32;
+                floats[b..b + 9].copy_from_slice(&[x, y, 0.0, x + 0.5, y, 0.0, x, y + 0.5, 0.0]);
+            }
+            vb.Unmap(0, None);
+            let vb_gpu = vb.GetGPUVirtualAddress();
+
+            let geom = D3D12_RAYTRACING_GEOMETRY_DESC {
+                Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
+                Flags: D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE,
+                Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
+                    Triangles: D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
+                        Transform3x4: 0,
+                        IndexFormat: DXGI_FORMAT_UNKNOWN,
+                        VertexFormat: DXGI_FORMAT_R32G32B32_FLOAT,
+                        IndexCount: 0,
+                        VertexCount: 192,
+                        IndexBuffer: 0,
+                        VertexBuffer: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE {
+                            StartAddress: vb_gpu,
+                            StrideInBytes: 12,
+                        },
+                    },
+                },
+            };
+
+            // Query prebuild sizes with ALLOW_UPDATE | ALLOW_COMPACTION (exact rt.rs path)
+            let geoms_init = [geom, geom, geom, geom];
+            let init_flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE
+                | D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION;
+            let blas_inputs_init = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
+                Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL,
+                Flags: init_flags,
+                NumDescs: geoms_init.len() as u32,
+                DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
+                Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 { pGeometryDescs: geoms_init.as_ptr() },
+            };
+            let mut blas_info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
+            device5.GetRaytracingAccelerationStructurePrebuildInfo(&blas_inputs_init, &mut blas_info);
+            let blas_stride = blas_info.ResultDataMaxSizeInBytes.next_multiple_of(256);
+            let scratch_stride = blas_info
+                .ScratchDataSizeInBytes
+                .max(blas_info.UpdateScratchDataSizeInBytes)
+                .next_multiple_of(256);
+
+            const N_BLAS: usize = 32;
+            let blas_buf = mk_buf(
+                D3D12_HEAP_TYPE_DEFAULT,
+                blas_stride * N_BLAS as u64,
+                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
+            );
+            let blas_copy_buf = mk_buf(
+                D3D12_HEAP_TYPE_DEFAULT,
+                blas_stride * N_BLAS as u64,
+                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
+            );
+            let tlas_inputs_probe = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
+                Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL,
+                Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE
+                    | D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE,
+                NumDescs: N_BLAS as u32,
+                DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
+                Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 { InstanceDescs: 0 },
+            };
+            let mut tlas_info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
+            device5.GetRaytracingAccelerationStructurePrebuildInfo(&tlas_inputs_probe, &mut tlas_info);
+            let tlas_buf = mk_buf(
+                D3D12_HEAP_TYPE_DEFAULT,
+                tlas_info.ResultDataMaxSizeInBytes.next_multiple_of(256),
+                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
+            );
+            let scratch_total = (scratch_stride * N_BLAS as u64)
+                .max(tlas_info.ScratchDataSizeInBytes.next_multiple_of(256))
+                + 65536;
+            let scratch_buf = mk_buf(
+                D3D12_HEAP_TYPE_DEFAULT,
+                scratch_total,
+                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            );
+            let post_buf = mk_buf(
+                D3D12_HEAP_TYPE_DEFAULT,
+                (N_BLAS * 8).max(256) as u64,
+                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            );
+            let inst_buf = mk_buf(
+                D3D12_HEAP_TYPE_UPLOAD,
+                (N_BLAS * 64) as u64,
+                D3D12_RESOURCE_FLAG_NONE,
+                D3D12_RESOURCE_STATE_GENERIC_READ,
+            );
+            let mut iptr = std::ptr::null_mut();
+            inst_buf.Map(0, None, Some(&mut iptr)).expect("map inst");
+            let inst_slice = std::slice::from_raw_parts_mut(iptr.cast::<D3D12_RAYTRACING_INSTANCE_DESC>(), N_BLAS);
+            let blas_base = blas_buf.GetGPUVirtualAddress();
+            for (i, d) in inst_slice.iter_mut().enumerate() {
+                *d = D3D12_RAYTRACING_INSTANCE_DESC {
+                    Transform: [1.0, 0.0, 0.0, i as f32, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+                    _bitfield1: (0xFF << 24) | (i as u32),
+                    _bitfield2: 0,
+                    AccelerationStructure: blas_base + i as u64 * blas_stride,
+                };
+            }
+            inst_buf.Unmap(0, None);
+
+            // Copy & residency staging resources
+            let src_up = mk_buf(
+                D3D12_HEAP_TYPE_UPLOAD,
+                1 << 20,
+                D3D12_RESOURCE_FLAG_NONE,
+                D3D12_RESOURCE_STATE_GENERIC_READ,
+            );
+            let dst_def = mk_buf(
+                D3D12_HEAP_TYPE_DEFAULT,
+                1 << 20,
+                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_COMMON,
+            );
+
+            let gfx_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("gfx_fence");
+            let cmp_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("cmp_fence");
+            let cpy_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("cpy_fence");
+            let res_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("res_fence");
+            let ev = CreateEventW(None, false, false, None).expect("event");
+
+            let mut allocs = Vec::new();
+            let mut lists = Vec::new();
+            let mut cpy_allocs = Vec::new();
+            let mut cpy_lists = Vec::new();
+            let mut cmp_allocs = Vec::new();
+            let mut cmp_lists = Vec::new();
+            for _ in 0..4 {
+                let a: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+                let l: ID3D12GraphicsCommandList4 = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &a, None).unwrap();
+                l.Close().unwrap();
+                allocs.push(a);
+                lists.push(l);
+
+                let ca: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY).unwrap();
+                let cl: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &ca, None).unwrap();
+                cl.Close().unwrap();
+                cpy_allocs.push(ca);
+                cpy_lists.push(cl);
+
+                let ma: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COMPUTE).unwrap();
+                let ml: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COMPUTE, &ma, None).unwrap();
+                ml.Close().unwrap();
+                cmp_allocs.push(ma);
+                cmp_lists.push(ml);
+            }
+
+            let t0 = Instant::now();
+            let mut gv = 0u64;
+            let mut cv = 0u64;
+            let mut mv = 0u64;
+            let mut rv = 0u64;
+            let strip_on_update = std::env::var("REPRO_STRIP_COMPACTION").ok().as_deref() != Some("0");
+
+            for frame in 0u64..400 {
+                let slot = (frame % 4) as usize;
+                if frame >= 4 {
+                    let wait_v = frame - 3;
+                    if gfx_fence.GetCompletedValue() < wait_v {
+                        gfx_fence.SetEventOnCompletion(wait_v, ev).unwrap();
+                        let w = WaitForSingleObject(ev, 10_000);
+                        assert_eq!(w, windows::Win32::Foundation::WAIT_OBJECT_0, "HANG at frame {frame}, removed={:?}", device.GetDeviceRemovedReason());
+                    }
+                }
+
+                // 1) Async residency enqueue + queue wait (like residency.rs)
+                if frame % 4 == 0 {
+                    let mut tex: Option<ID3D12Resource> = None;
+                    device
+                        .CreateCommittedResource(
+                            &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                            D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT,
+                            &D3D12_RESOURCE_DESC {
+                                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                                Width: 256,
+                                Height: 256,
+                                DepthOrArraySize: 1,
+                                MipLevels: 1,
+                                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                                Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                                Flags: D3D12_RESOURCE_FLAG_NONE,
+                                ..Default::default()
+                            },
+                            D3D12_RESOURCE_STATE_COMMON,
+                            None,
+                            &mut tex,
+                        )
+                        .expect("not-resident tex");
+                    let tex = tex.unwrap();
+                    let p: ID3D12Pageable = tex.cast().unwrap();
+                    rv += 1;
+                    device3.EnqueueMakeResident(D3D12_RESIDENCY_FLAG_NONE, &[Some(p)], &res_fence, rv).expect("EnqueueMakeResident");
+                    gfx_q.Wait(&res_fence, rv).expect("gfx wait res");
+                    cpy_q.Wait(&res_fence, rv).expect("cpy wait res");
+                }
+
+                // 2) Copy queue upload + signal -> Graphics waits on copy
+                cpy_allocs[slot].Reset().unwrap();
+                cpy_lists[slot].Reset(&cpy_allocs[slot], None).unwrap();
+                cpy_lists[slot].CopyBufferRegion(&dst_def, 0, &src_up, 0, 65536);
+                cpy_lists[slot].Close().unwrap();
+                cpy_q.ExecuteCommandLists(&[Some(cpy_lists[slot].cast().unwrap())]);
+                cv += 1;
+                cpy_q.Signal(&cpy_fence, cv).unwrap();
+
+                // 3) Compute queue waits on previous graphics, signals cmp_fence
+                if gv > 0 {
+                    cmp_q.Wait(&gfx_fence, gv).unwrap();
+                }
+                cmp_allocs[slot].Reset().unwrap();
+                cmp_lists[slot].Reset(&cmp_allocs[slot], None).unwrap();
+                cmp_lists[slot].Close().unwrap();
+                cmp_q.ExecuteCommandLists(&[Some(cmp_lists[slot].cast().unwrap())]);
+                mv += 1;
+                cmp_q.Signal(&cmp_fence, mv).unwrap();
+
+                // 4) Graphics waits on copy + compute, then runs RTAS builds/updates/copies
+                //    modeled on GTA VI list 6: compute pass + postbuild queries + BuildBatch
+                //    + VUID-03667 flag mismatch + TLAS + CLONE + COPY dispatch.
+                gfx_q.Wait(&cpy_fence, cv).unwrap();
+                gfx_q.Wait(&cmp_fence, mv).unwrap();
+
+                allocs[slot].Reset().unwrap();
+                lists[slot].Reset(&allocs[slot], None).unwrap();
+                let l4 = &lists[slot];
+                let updating = frame > 0 && frame % 20 != 0;
+                let flags = if updating {
+                    if strip_on_update {
+                        D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE
+                            | D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE
+                    } else {
+                        init_flags | D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE
+                    }
+                } else {
+                    init_flags
+                };
+                // Multi-geometry BLAS (4 geometries per BLAS, like skinned cutscene meshes)
+                let geoms = [geom, geom, geom, geom];
+                let blas_inputs = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
+                    Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL,
+                    Flags: flags,
+                    NumDescs: geoms.len() as u32,
+                    DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
+                    Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 { pGeometryDescs: geoms.as_ptr() },
+                };
+                // Transition vertex/instance buffer UAV -> NON_PIXEL_SR (no uav_barrier, mirroring INSTANCES -> TLAS)
+                let post_desc = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
+                    DestBuffer: post_buf.GetGPUVirtualAddress(),
+                    InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
+                };
+                for i in 0..N_BLAS {
+                    let dst = blas_base + i as u64 * blas_stride;
+                    let desc = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
+                        DestAccelerationStructureData: dst,
+                        Inputs: blas_inputs,
+                        SourceAccelerationStructureData: if updating { dst } else { 0 },
+                        ScratchAccelerationStructureData: scratch_buf.GetGPUVirtualAddress() + i as u64 * scratch_stride,
+                    };
+                    // Mix postbuild queries on non-updating builds inside same BuildBatch
+                    let post = (!updating && i % 2 == 0).then(|| D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
+                        DestBuffer: post_desc.DestBuffer + (i as u64) * 8,
+                        InfoType: post_desc.InfoType,
+                    });
+                    l4.BuildRaytracingAccelerationStructure(&desc, post.as_ref().map(std::slice::from_ref));
+                }
+                // Scoped UAV barrier (like rt.rs build_barriers)
+                l4.ResourceBarrier(&[resource_uav_barrier(&blas_buf), resource_uav_barrier(&scratch_buf)]);
+                // TLAS build / update
+                let tlas_desc = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
+                    DestAccelerationStructureData: tlas_buf.GetGPUVirtualAddress(),
+                    Inputs: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
+                        Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL,
+                        Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE
+                            | D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE
+                            | if updating {
+                                D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE
+                            } else {
+                                D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_NONE
+                            },
+                        NumDescs: N_BLAS as u32,
+                        DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
+                        Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 {
+                            InstanceDescs: inst_buf.GetGPUVirtualAddress(),
+                        },
+                    },
+                    SourceAccelerationStructureData: if updating { tlas_buf.GetGPUVirtualAddress() } else { 0 },
+                    ScratchAccelerationStructureData: scratch_buf.GetGPUVirtualAddress(),
+                };
+                l4.BuildRaytracingAccelerationStructure(&tlas_desc, None);
+                l4.ResourceBarrier(&[uav_barrier()]);
+                if frame % 10 == 5 {
+                    l4.CopyRaytracingAccelerationStructure(
+                        blas_copy_buf.GetGPUVirtualAddress(),
+                        blas_base,
+                        D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE,
+                    );
+                    l4.ResourceBarrier(&[resource_uav_barrier(&blas_copy_buf)]);
+                }
+                l4.Close().unwrap();
+                gfx_q.ExecuteCommandLists(&[Some(l4.cast().unwrap())]);
+                gv += 1;
+                gfx_q.Signal(&gfx_fence, gv).unwrap();
+            }
+            if gfx_fence.GetCompletedValue() < gv {
+                gfx_fence.SetEventOnCompletion(gv, ev).unwrap();
+                let w = WaitForSingleObject(ev, 10_000);
+                assert_eq!(w, windows::Win32::Foundation::WAIT_OBJECT_0, "FINAL HANG, removed={:?}", device.GetDeviceRemovedReason());
+            }
+            eprintln!("REPRO_OK: 400 frames RTAS+3-queue+residency completed in {:.2}s (strip_on_update={strip_on_update})", t0.elapsed().as_secs_f64());
+        }
     }
 }
 

@@ -2032,12 +2032,18 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
         crate::aftermath::wait_dump();
     }
     // vkd3d-proton marks the device removed before it writes its fault
-    // report (up to 5 s to see the loss, 1 s for the driver's report: its
-    // `device.c`, `d3d12_device_report_fault`); ending the process at once
-    // would cut the report off.
+    // report (`device.c`, `d3d12_device_report_fault`). On NVIDIA Linux
+    // `vkDeviceWaitIdle` can block up to ~16 s until the driver timeout
+    // confirms `VK_ERROR_DEVICE_LOST`, so wait long enough for breadcrumbs
+    // and fault output to flush (default 25 s; override via `LARP_FAULT_WAIT_SECS`).
     if removed && let Some(config) = vkd3d_reports_faults() {
-        tracing::error!("device removal: the process ends in 6 s, after vkd3d-proton's fault report (VKD3D_CONFIG={config})");
-        std::thread::sleep(std::time::Duration::from_secs(6));
+        let wait_secs = vkd3d_fault_wait_secs();
+        if wait_secs > 0 {
+            tracing::error!(
+                "device removal: the process ends in {wait_secs} s, after vkd3d-proton's fault report (VKD3D_CONFIG={config})"
+            );
+            std::thread::sleep(std::time::Duration::from_secs(wait_secs));
+        }
     }
     match ON_FAILURE.get() {
         Some(report) => report(&text),
@@ -2055,6 +2061,17 @@ fn vkd3d_reports_faults() -> Option<String> {
         .split([',', ';'])
         .any(|o| o == "fault" || o == "breadcrumbs" || o == "breadcrumbs_sync" || o == "breadcrumbs_trace")
         .then_some(config)
+}
+
+fn parse_fault_wait_secs(asked: Option<&str>) -> u64 {
+    asked
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(45)
+        .min(120)
+}
+
+fn vkd3d_fault_wait_secs() -> u64 {
+    parse_fault_wait_secs(std::env::var("LARP_FAULT_WAIT_SECS").ok().as_deref())
 }
 
 // Retain the first initialization failure. Optional consumers may decline
@@ -13211,8 +13228,11 @@ impl HostList {
     }
 
     /// Notes that this list recorded a ray-tracing structure/positions write so
-    /// cross-queue submissions carrying RT reads or writes are ordered against it.
+    /// cross-queue submissions carrying RT reads or writes are ordered against it,
+    /// flushes any coalesced enhanced barriers, and marks native GPU work so the
+    /// list is never skipped or barrier-folded at submission.
     pub(crate) fn note_rt_write(&self) {
+        self.note_gpu_work();
         self.rt_write.store(true, Ordering::Relaxed);
     }
 
@@ -19858,6 +19878,35 @@ mod removal_report_tests {
         crate::shadow::unregister(1, base as u64);
     }
 
+    #[test]
+    fn vkd3d_fault_wait_secs_defaults_to_45_and_honors_override() {
+        assert_eq!(parse_fault_wait_secs(None), 45);
+        assert_eq!(parse_fault_wait_secs(Some("")), 45);
+        assert_eq!(parse_fault_wait_secs(Some("invalid")), 45);
+        assert_eq!(parse_fault_wait_secs(Some("0")), 0);
+        assert_eq!(parse_fault_wait_secs(Some(" 40 ")), 40);
+        assert_eq!(parse_fault_wait_secs(Some("999")), 120);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires an isolated D3D12 device"]
+    fn note_rt_write_marks_gpu_work_and_prevents_barrier_folding() {
+        let device = host().expect("D3D12 host");
+        let list = device.new_list().unwrap();
+        assert!(!list.has_gpu_work());
+        list.note_barriers(&[crate::barriers::FULL], &[]);
+        assert_eq!(list.gpu_work.load(Ordering::Relaxed), GPU_BARRIERS);
+        assert!(list.fold_barriers(true, false).is_some());
+
+        list.note_rt_write();
+        assert!(list.has_gpu_work());
+        assert_eq!(list.gpu_work.load(Ordering::Relaxed), GPU_COMMANDS);
+        assert!(list.fold_barriers(true, false).is_none());
+        assert!(!list.has_pending_barriers.load(Ordering::Relaxed));
+        list.close();
+        list.release();
+    }
     #[cfg(windows)]
     #[test]
     #[ignore = "requires an isolated D3D12 device and registered upload object"]
